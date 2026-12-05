@@ -103,7 +103,7 @@ func TestFirestoreSessionService_PersistenceAndHydration(t *testing.T) {
 		t.Fatalf("Create failed: %v", err)
 	}
 
-	ev := session.NewEvent("inv-1")
+	ev := session.NewEventWithContext(ctx, "inv-1")
 	ev.Author = "user"
 	ev.Content = genai.NewContentFromText("找王大明", genai.RoleUser)
 	if err := svc1.AppendEvent(ctx, createResp.Session, ev); err != nil {

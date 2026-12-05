@@ -349,6 +349,29 @@ func (h *BotHandler) HandlePostbackEvent(ctx context.Context, replyToken, userID
 				QuickReply: flex.GetQuickReplyItems(),
 			},
 		})
+
+	case "add_backside":
+		if h.Repo.GetCardByID(ctx, userID, cardID) == nil {
+			return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
+				{
+					Type:       "text",
+					Text:       "找不到該名片資料。",
+					QuickReply: flex.GetQuickReplyItems(),
+				},
+			})
+		}
+		h.StateStore.Set(ctx, userID, models.UserState{
+			Action:    models.ActionAwaitingBacksideImage,
+			CardID:    cardID,
+			ExpiresAt: h.now() + config.PendingBacksideTimeoutSeconds,
+		})
+		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
+			{
+				Type:       "text",
+				Text:       "請傳送背面照片 📸",
+				QuickReply: flex.GetCancelBacksideQuickReply(),
+			},
+		})
 	}
 
 	// Actions below require a valid card_id
@@ -400,20 +423,6 @@ func (h *BotHandler) HandlePostbackEvent(ctx context.Context, replyToken, userID
 		})
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 			{Type: "text", Text: fmt.Sprintf("請輸入「%s」的新「%s」：", cardName, fieldLabel)},
-		})
-
-	case "add_backside":
-		h.StateStore.Set(ctx, userID, models.UserState{
-			Action:    models.ActionAwaitingBacksideImage,
-			CardID:    cardID,
-			ExpiresAt: h.now() + config.PendingBacksideTimeoutSeconds,
-		})
-		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
-			{
-				Type:       "text",
-				Text:       "請傳送背面照片 📸",
-				QuickReply: flex.GetCancelBacksideQuickReply(),
-			},
 		})
 
 	case "send_email":

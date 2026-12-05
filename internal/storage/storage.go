@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -59,7 +60,7 @@ func NewStoreRepository(fsClient *firestore.Client, rtdbClient *db.Client, bucke
 func InitCloudClients(ctx context.Context, cfg *config.Config) (*firestore.Client, *db.Client, *gcs.BucketHandle, error) {
 	var opts []option.ClientOption
 	if cfg.CredentialsJSON != "" {
-		opts = append(opts, option.WithCredentialsJSON([]byte(cfg.CredentialsJSON)))
+		opts = append(opts, option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(cfg.CredentialsJSON)))
 	}
 
 	var fsClient *firestore.Client
@@ -80,18 +81,24 @@ func InitCloudClients(ctx context.Context, cfg *config.Config) (*firestore.Clien
 	}
 	app, err := firebase.NewApp(ctx, fbConfig, opts...)
 	if err != nil {
+		log.Printf("storage.InitCloudClients: firebase.NewApp failed: %v", err)
 		return fsClient, nil, nil, nil
 	}
 
 	var rtdbClient *db.Client
 	if cfg.FirebaseURL != "" {
-		rtdbClient, _ = app.Database(ctx)
+		if rtdbClient, err = app.Database(ctx); err != nil {
+			log.Printf("storage.InitCloudClients: app.Database failed: %v", err)
+		}
 	}
 
 	var bucketHandle *gcs.BucketHandle
 	if cfg.FirebaseStorageBucket != "" {
-		if stClient, err := app.Storage(ctx); err == nil {
-			bucketHandle, _ = stClient.DefaultBucket()
+		stClient, err := app.Storage(ctx)
+		if err != nil {
+			log.Printf("storage.InitCloudClients: app.Storage failed: %v", err)
+		} else if bucketHandle, err = stClient.DefaultBucket(); err != nil {
+			log.Printf("storage.InitCloudClients: DefaultBucket failed: %v", err)
 		}
 	}
 
@@ -103,7 +110,9 @@ func (r *StoreRepository) GetAllCards(ctx context.Context, userID string) map[st
 	if r.rtdbCli != nil {
 		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s", config.NamecardPath, userID))
 		var raw map[string]map[string]any
-		if err := ref.Get(ctx, &raw); err == nil && len(raw) > 0 {
+		if err := ref.Get(ctx, &raw); err != nil {
+			log.Printf("storage.GetAllCards: RTDB get failed (userID=%s): %v", userID, err)
+		} else if len(raw) > 0 {
 			res := make(map[string]models.Namecard, len(raw))
 			for cid, data := range raw {
 				card := models.NamecardFromMap(data)
@@ -119,7 +128,9 @@ func (r *StoreRepository) GetAllCards(ctx context.Context, userID string) map[st
 	if r.firestoreCli != nil {
 		col := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards")
 		snaps, err := col.Documents(ctx).GetAll()
-		if err == nil && len(snaps) > 0 {
+		if err != nil {
+			log.Printf("storage.GetAllCards: Firestore list failed (userID=%s): %v", userID, err)
+		} else if len(snaps) > 0 {
 			res := make(map[string]models.Namecard, len(snaps))
 			for _, s := range snaps {
 				card := models.NamecardFromMap(s.Data())
@@ -190,7 +201,9 @@ func (r *StoreRepository) AddNamecard(ctx context.Context, card models.Namecard,
 	// Save to RTDB if configured
 	if r.rtdbCli != nil {
 		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s", config.NamecardPath, userID))
-		if pushRef, err := ref.Push(ctx, card.ToMap()); err == nil && pushRef.Key != "" {
+		if pushRef, err := ref.Push(ctx, card.ToMap()); err != nil {
+			log.Printf("storage.AddNamecard: RTDB push failed (userID=%s cardID=%s): %v", userID, cardID, err)
+		} else if pushRef.Key != "" {
 			cardID = pushRef.Key
 			card.CardID = cardID
 		}
@@ -199,7 +212,9 @@ func (r *StoreRepository) AddNamecard(ctx context.Context, card models.Namecard,
 	// Save to Firestore if configured
 	if r.firestoreCli != nil {
 		docRef := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards").Doc(cardID)
-		_, _ = docRef.Set(ctx, card.ToMap())
+		if _, err := docRef.Set(ctx, card.ToMap()); err != nil {
+			log.Printf("storage.AddNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
+		}
 	}
 
 	// Save to shared memory
@@ -227,18 +242,22 @@ func (r *StoreRepository) UpdateNamecard(ctx context.Context, userID, cardID str
 
 	if r.rtdbCli != nil {
 		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s/%s", config.NamecardPath, userID, cardID))
-		_ = ref.Update(ctx, map[string]any{
+		if err := ref.Update(ctx, map[string]any{
 			"name":    existing.Name,
 			"title":   existing.Title,
 			"company": existing.Company,
 			"address": existing.Address,
 			"phone":   existing.Phone,
 			"email":   existing.Email,
-		})
+		}); err != nil {
+			log.Printf("storage.UpdateNamecard: RTDB update failed (userID=%s cardID=%s): %v", userID, cardID, err)
+		}
 	}
 	if r.firestoreCli != nil {
 		docRef := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards").Doc(cardID)
-		_, _ = docRef.Set(ctx, existing.ToMap())
+		if _, err := docRef.Set(ctx, existing.ToMap()); err != nil {
+			log.Printf("storage.UpdateNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
+		}
 	}
 
 	r.mu.Lock()
@@ -280,11 +299,15 @@ func (r *StoreRepository) UpdateNamecardField(ctx context.Context, userID, cardI
 
 	if r.rtdbCli != nil {
 		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s/%s", config.NamecardPath, userID, cardID))
-		_ = ref.Update(ctx, map[string]any{field: value})
+		if err := ref.Update(ctx, map[string]any{field: value}); err != nil {
+			log.Printf("storage.UpdateNamecardField: RTDB update failed (userID=%s cardID=%s field=%s): %v", userID, cardID, field, err)
+		}
 	}
 	if r.firestoreCli != nil {
 		docRef := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards").Doc(cardID)
-		_, _ = docRef.Set(ctx, card.ToMap())
+		if _, err := docRef.Set(ctx, card.ToMap()); err != nil {
+			log.Printf("storage.UpdateNamecardField: Firestore set failed (userID=%s cardID=%s field=%s): %v", userID, cardID, field, err)
+		}
 	}
 
 	r.mu.Lock()
@@ -323,11 +346,15 @@ func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string
 			// Delete duplicate
 			if r.rtdbCli != nil {
 				ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s/%s", config.NamecardPath, userID, cid))
-				_ = ref.Delete(ctx)
+				if err := ref.Delete(ctx); err != nil {
+					log.Printf("storage.RemoveRedundantData: RTDB delete failed (userID=%s cardID=%s): %v", userID, cid, err)
+				}
 			}
 			if r.firestoreCli != nil {
 				docRef := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards").Doc(cid)
-				_, _ = docRef.Delete(ctx)
+				if _, err := docRef.Delete(ctx); err != nil {
+					log.Printf("storage.RemoveRedundantData: Firestore delete failed (userID=%s cardID=%s): %v", userID, cid, err)
+				}
 			}
 			r.mu.Lock()
 			if r.memCards[userID] != nil {
@@ -413,15 +440,19 @@ func (r *StoreRepository) UploadQRCodeToStorage(ctx context.Context, pngBytes []
 	w := obj.NewWriter(ctx)
 	w.ContentType = "image/png"
 	if _, err := w.Write(pngBytes); err != nil {
+		log.Printf("storage.UploadQRCodeToStorage: write failed (userID=%s cardID=%s): %v", userID, cardID, err)
 		_ = w.Close()
 		return ""
 	}
 	if err := w.Close(); err != nil {
+		log.Printf("storage.UploadQRCodeToStorage: close failed (userID=%s cardID=%s): %v", userID, cardID, err)
 		return ""
 	}
 
 	// Make publicly readable (matching blob.make_public() in Python)
-	_ = obj.ACL().Set(ctx, gcs.AllUsers, gcs.RoleReader)
+	if err := obj.ACL().Set(ctx, gcs.AllUsers, gcs.RoleReader); err != nil {
+		log.Printf("storage.UploadQRCodeToStorage: ACL set failed (userID=%s cardID=%s): %v", userID, cardID, err)
+	}
 
 	return fmt.Sprintf("https://storage.googleapis.com/%s/%s", r.bucketName, blobName)
 }

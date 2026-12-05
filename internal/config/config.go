@@ -99,13 +99,13 @@ func Load() (*Config, error) {
 	}
 
 	if cfg.ChannelSecret == "" {
-		return nil, fmt.Errorf("Specify ChannelSecret as environment variable.")
+		return nil, fmt.Errorf("specify ChannelSecret as environment variable")
 	}
 	if cfg.ChannelAccessToken == "" {
-		return nil, fmt.Errorf("Specify ChannelAccessToken as environment variable.")
+		return nil, fmt.Errorf("specify ChannelAccessToken as environment variable")
 	}
 	if cfg.ProjectID == "" {
-		return nil, fmt.Errorf("Specify PROJECT_ID as environment variable.")
+		return nil, fmt.Errorf("specify PROJECT_ID as environment variable")
 	}
 
 	return cfg, nil

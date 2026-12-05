@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -110,10 +111,14 @@ func (s *UserStateStore) Get(ctx context.Context, userID string) (models.UserSta
 
 	if s.store != nil {
 		data, err := s.store.LoadDoc(ctx, config.FirestoreUserStateCollection, userID)
-		if err == nil && len(data) > 0 {
+		if err != nil {
+			log.Printf("memory.UserStateStore.Get: LoadDoc failed (userID=%s): %v", userID, err)
+		} else if len(data) > 0 {
 			if rawJSON, ok := data["payload_json"].(string); ok && rawJSON != "" {
 				var loaded models.UserState
-				if json.Unmarshal([]byte(rawJSON), &loaded) == nil && loaded.Action != "" {
+				if err := json.Unmarshal([]byte(rawJSON), &loaded); err != nil {
+					log.Printf("memory.UserStateStore.Get: unmarshal failed (userID=%s): %v", userID, err)
+				} else if loaded.Action != "" {
 					s.mu.Lock()
 					s.cache[userID] = loaded
 					s.mu.Unlock()
@@ -132,14 +137,19 @@ func (s *UserStateStore) Set(ctx context.Context, userID string, state models.Us
 	s.mu.Unlock()
 
 	if s.store != nil {
-		if rawBytes, err := json.Marshal(state); err == nil {
-			_ = s.store.SaveDoc(ctx, config.FirestoreUserStateCollection, userID, map[string]any{
-				"user_id":      userID,
-				"action":       string(state.Action),
-				"expires_at":   state.ExpiresAt,
-				"updated_at":   time.Now().UTC().Format(time.RFC3339),
-				"payload_json": string(rawBytes),
-			})
+		rawBytes, err := json.Marshal(state)
+		if err != nil {
+			log.Printf("memory.UserStateStore.Set: marshal failed (userID=%s cardID=%s): %v", userID, state.CardID, err)
+			return
+		}
+		if err := s.store.SaveDoc(ctx, config.FirestoreUserStateCollection, userID, map[string]any{
+			"user_id":      userID,
+			"action":       string(state.Action),
+			"expires_at":   state.ExpiresAt,
+			"updated_at":   time.Now().UTC().Format(time.RFC3339),
+			"payload_json": string(rawBytes),
+		}); err != nil {
+			log.Printf("memory.UserStateStore.Set: SaveDoc failed (userID=%s cardID=%s): %v", userID, state.CardID, err)
 		}
 	}
 }
@@ -151,7 +161,9 @@ func (s *UserStateStore) Delete(ctx context.Context, userID string) {
 	s.mu.Unlock()
 
 	if s.store != nil {
-		_ = s.store.DeleteDoc(ctx, config.FirestoreUserStateCollection, userID)
+		if err := s.store.DeleteDoc(ctx, config.FirestoreUserStateCollection, userID); err != nil {
+			log.Printf("memory.UserStateStore.Delete: DeleteDoc failed (userID=%s): %v", userID, err)
+		}
 	}
 }
 
@@ -177,7 +189,9 @@ func (s *UserStateStore) SweepExpiredStates(ctx context.Context, now float64) {
 
 	if s.store != nil {
 		for _, uid := range expiredUsers {
-			_ = s.store.DeleteDoc(ctx, config.FirestoreUserStateCollection, uid)
+			if err := s.store.DeleteDoc(ctx, config.FirestoreUserStateCollection, uid); err != nil {
+				log.Printf("memory.UserStateStore.SweepExpiredStates: DeleteDoc failed (userID=%s): %v", uid, err)
+			}
 		}
 	}
 }
@@ -241,16 +255,19 @@ func (s *FirestoreSessionService) persistSession(ctx context.Context, sess sessi
 	}
 	rawBytes, err := json.Marshal(doc)
 	if err != nil {
+		log.Printf("memory.FirestoreSessionService.persistSession: marshal failed (userID=%s sessionID=%s): %v", sess.UserID(), sess.ID(), err)
 		return
 	}
 	docID := sessionDocKey(sess.AppName(), sess.UserID(), sess.ID())
-	_ = s.store.SaveDoc(ctx, config.FirestoreADKSessionCollection, docID, map[string]any{
+	if err := s.store.SaveDoc(ctx, config.FirestoreADKSessionCollection, docID, map[string]any{
 		"app_name":     sess.AppName(),
 		"user_id":      sess.UserID(),
 		"session_id":   sess.ID(),
 		"updated_at":   doc.UpdatedAt.Format(time.RFC3339),
 		"payload_json": string(rawBytes),
-	})
+	}); err != nil {
+		log.Printf("memory.FirestoreSessionService.persistSession: SaveDoc failed (userID=%s sessionID=%s): %v", sess.UserID(), sess.ID(), err)
+	}
 }
 
 func (s *FirestoreSessionService) hydrateFromFirestoreIfNeeded(ctx context.Context, appName, userID, sessionID string) {
@@ -259,7 +276,11 @@ func (s *FirestoreSessionService) hydrateFromFirestoreIfNeeded(ctx context.Conte
 	}
 	docID := sessionDocKey(appName, userID, sessionID)
 	data, err := s.store.LoadDoc(ctx, config.FirestoreADKSessionCollection, docID)
-	if err != nil || len(data) == 0 {
+	if err != nil {
+		log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: LoadDoc failed (userID=%s sessionID=%s): %v", userID, sessionID, err)
+		return
+	}
+	if len(data) == 0 {
 		return
 	}
 	rawJSON, ok := data["payload_json"].(string)
@@ -268,6 +289,7 @@ func (s *FirestoreSessionService) hydrateFromFirestoreIfNeeded(ctx context.Conte
 	}
 	var persisted persistedSessionDoc
 	if err := json.Unmarshal([]byte(rawJSON), &persisted); err != nil {
+		log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: unmarshal failed (userID=%s sessionID=%s): %v", userID, sessionID, err)
 		return
 	}
 
@@ -278,11 +300,16 @@ func (s *FirestoreSessionService) hydrateFromFirestoreIfNeeded(ctx context.Conte
 		State:     persisted.State,
 	})
 	if err != nil || createResp == nil || createResp.Session == nil {
+		if err != nil {
+			log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: inMemory.Create failed (userID=%s sessionID=%s): %v", userID, sessionID, err)
+		}
 		return
 	}
 	for _, ev := range persisted.Events {
 		if ev != nil {
-			_ = s.inMemory.AppendEvent(ctx, createResp.Session, ev)
+			if err := s.inMemory.AppendEvent(ctx, createResp.Session, ev); err != nil {
+				log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: AppendEvent failed (userID=%s sessionID=%s): %v", userID, sessionID, err)
+			}
 		}
 	}
 }
@@ -325,7 +352,9 @@ func (s *FirestoreSessionService) Delete(ctx context.Context, req *session.Delet
 	err := s.inMemory.Delete(ctx, req)
 	if s.store != nil {
 		docID := sessionDocKey(req.AppName, req.UserID, req.SessionID)
-		_ = s.store.DeleteDoc(ctx, config.FirestoreADKSessionCollection, docID)
+		if err := s.store.DeleteDoc(ctx, config.FirestoreADKSessionCollection, docID); err != nil {
+			log.Printf("memory.FirestoreSessionService.Delete: DeleteDoc failed (userID=%s sessionID=%s): %v", req.UserID, req.SessionID, err)
+		}
 	}
 	return err
 }
@@ -342,7 +371,9 @@ func (s *FirestoreSessionService) AppendEvent(ctx context.Context, sess session.
 		AppName:   sess.AppName(),
 		UserID:    sess.UserID(),
 		SessionID: sess.ID(),
-	}); err == nil && updated != nil {
+	}); err != nil {
+		log.Printf("memory.FirestoreSessionService.AppendEvent: reload session failed (userID=%s sessionID=%s): %v", sess.UserID(), sess.ID(), err)
+	} else if updated != nil {
 		s.persistSession(ctx, updated.Session)
 	}
 	return nil
@@ -387,13 +418,15 @@ func (m *FirestoreMemoryService) AddSessionToMemory(ctx context.Context, sess se
 			}
 		}
 		docID := sessionDocKey(sess.AppName(), sess.UserID(), sess.ID())
-		_ = m.store.SaveDoc(ctx, config.FirestoreADKMemoryCollection, docID, map[string]any{
+		if err := m.store.SaveDoc(ctx, config.FirestoreADKMemoryCollection, docID, map[string]any{
 			"app_name":   sess.AppName(),
 			"user_id":    sess.UserID(),
 			"session_id": sess.ID(),
 			"summary":    strings.Join(texts, "\n"),
 			"updated_at": time.Now().UTC().Format(time.RFC3339),
-		})
+		}); err != nil {
+			log.Printf("memory.FirestoreMemoryService.AddSessionToMemory: SaveDoc failed (userID=%s sessionID=%s): %v", sess.UserID(), sess.ID(), err)
+		}
 	}
 	return err
 }

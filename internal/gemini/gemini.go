@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/jpeg"
 	_ "image/png"
+	"log"
 
 	"google.golang.org/genai"
 
@@ -133,9 +134,11 @@ func (g *GenAIClient) generate(ctx context.Context, parts []*genai.Part, schema 
 		resp, err = g.Client.Models.GenerateContent(ctx, modelName, contents, genCfg)
 	}
 	if err != nil {
+		log.Printf("gemini.generate: GenerateContent failed (model=%s): %v", modelName, err)
 		return "", err
 	}
 	if resp == nil {
+		log.Printf("gemini.generate: empty response from Gemini (model=%s)", modelName)
 		return "", fmt.Errorf("empty response from Gemini")
 	}
 	return resp.Text(), nil
@@ -145,6 +148,7 @@ func (g *GenAIClient) generate(ctx context.Context, parts []*genai.Part, schema 
 func (g *GenAIClient) GenerateJSONFromImage(ctx context.Context, imgBytes []byte, prompt string) (string, error) {
 	jpegBytes, err := NormalizeToJPEG(imgBytes)
 	if err != nil {
+		log.Printf("gemini.GenerateJSONFromImage: normalize image failed: %v", err)
 		return "", err
 	}
 	parts := []*genai.Part{
@@ -158,10 +162,12 @@ func (g *GenAIClient) GenerateJSONFromImage(ctx context.Context, imgBytes []byte
 func (g *GenAIClient) GenerateJSONFromTwoImages(ctx context.Context, frontBytes, backBytes []byte, prompt string) (string, error) {
 	frontJPEG, err := NormalizeToJPEG(frontBytes)
 	if err != nil {
+		log.Printf("gemini.GenerateJSONFromTwoImages: normalize front image failed: %v", err)
 		return "", fmt.Errorf("front image error: %w", err)
 	}
 	backJPEG, err := NormalizeToJPEG(backBytes)
 	if err != nil {
+		log.Printf("gemini.GenerateJSONFromTwoImages: normalize back image failed: %v", err)
 		return "", fmt.Errorf("back image error: %w", err)
 	}
 	parts := []*genai.Part{
@@ -176,6 +182,7 @@ func (g *GenAIClient) GenerateJSONFromTwoImages(ctx context.Context, frontBytes,
 func (g *GenAIClient) EnrichJSONWithBackside(ctx context.Context, existingCardJSON string, backBytes []byte, prompt string) (string, error) {
 	backJPEG, err := NormalizeToJPEG(backBytes)
 	if err != nil {
+		log.Printf("gemini.EnrichJSONWithBackside: normalize back image failed: %v", err)
 		return "", fmt.Errorf("back image error: %w", err)
 	}
 	parts := []*genai.Part{

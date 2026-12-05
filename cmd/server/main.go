@@ -41,64 +41,7 @@ func extractUserID(src webhook.SourceInterface) string {
 	}
 }
 
-func main() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	cfg, err := config.Load()
-	if err != nil {
-		log.Fatalf("Configuration error: %v", err)
-	}
-
-	// 1. Initialize Cloud Firestore, Firebase RTDB (optional), and Cloud Storage
-	fsClient, rtdbClient, bucketHandle, err := storage.InitCloudClients(ctx, cfg)
-	if err != nil {
-		log.Printf("Warning: Cloud client initialization encountered error (running with shared memory fallback): %v", err)
-	} else {
-		log.Println("Cloud Firestore & Firebase Admin SDK initialized successfully.")
-	}
-	if fsClient != nil {
-		defer fsClient.Close()
-	}
-
-	// 2. Initialize Shared Memory + Firestore Persistence Services
-	docStore := internalmem.NewFirestoreDocStore(fsClient)
-	stateStore := internalmem.NewUserStateStore(docStore)
-	sessionSvc := internalmem.NewFirestoreSessionService(docStore)
-	memorySvc := internalmem.NewFirestoreMemoryService(docStore)
-
-	// 3. Initialize Card Repository (Firestore + Firebase RTDB + Shared Memory Cache)
-	repo := storage.NewStoreRepository(fsClient, rtdbClient, bucketHandle, cfg.FirebaseStorageBucket)
-
-	// 4. Initialize Gemini Vision Client (Single & Double-Sided OCR)
-	visionCli, err := gemini.NewGenAIClient(ctx, cfg.ProjectID, cfg.Location)
-	if err != nil {
-		log.Fatalf("Failed to initialize Gemini Vision client: %v", err)
-	}
-
-	// 5. Initialize Shared ADK Agent & Runner (backed by Firestore SessionService & MemoryService)
-	adkSvc, err := agent.NewADKService(
-		ctx,
-		cfg.ProjectID,
-		cfg.Location,
-		repo,
-		stateStore,
-		sessionSvc,
-		memorySvc,
-		nil,
-	)
-	if err != nil {
-		log.Fatalf("Failed to initialize ADK Agent service: %v", err)
-	}
-
-	// 6. Initialize LINE Messaging API client & BotHandler
-	lineMessenger, err := bot.NewSDKLineMessenger(cfg.ChannelAccessToken)
-	if err != nil {
-		log.Fatalf("Failed to initialize LINE Messaging API client: %v", err)
-	}
-	handler := bot.NewBotHandler(lineMessenger, repo, stateStore, visionCli, adkSvc)
-
-	// 7. Setup HTTP Routes (matching FastAPI GET / and POST /)
+func newServerMux(channelSecret string, handler *bot.BotHandler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -107,7 +50,7 @@ func main() {
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 
 		case http.MethodPost:
-			cb, err := webhook.ParseRequest(cfg.ChannelSecret, r)
+			cb, err := webhook.ParseRequest(channelSecret, r)
 			if err != nil {
 				if errors.Is(err, webhook.ErrInvalidSignature) {
 					http.Error(w, "Invalid signature", http.StatusBadRequest)
@@ -168,10 +111,70 @@ func main() {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
+	return mux
+}
 
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("Configuration error: %v", err)
+	}
+
+	// 1. Initialize Cloud Firestore, Firebase RTDB (optional), and Cloud Storage
+	fsClient, rtdbClient, bucketHandle, err := storage.InitCloudClients(ctx, cfg)
+	if err != nil {
+		log.Printf("Warning: Cloud client initialization encountered error (running with shared memory fallback): %v", err)
+	} else {
+		log.Println("Cloud Firestore & Firebase Admin SDK initialized successfully.")
+	}
+	if fsClient != nil {
+		defer fsClient.Close()
+	}
+
+	// 2. Initialize Shared Memory + Firestore Persistence Services
+	docStore := internalmem.NewFirestoreDocStore(fsClient)
+	stateStore := internalmem.NewUserStateStore(docStore)
+	sessionSvc := internalmem.NewFirestoreSessionService(docStore)
+	memorySvc := internalmem.NewFirestoreMemoryService(docStore)
+
+	// 3. Initialize Card Repository (Firestore + Firebase RTDB + Shared Memory Cache)
+	repo := storage.NewStoreRepository(fsClient, rtdbClient, bucketHandle, cfg.FirebaseStorageBucket)
+
+	// 4. Initialize Gemini Vision Client (Single & Double-Sided OCR)
+	visionCli, err := gemini.NewGenAIClient(ctx, cfg.ProjectID, cfg.Location)
+	if err != nil {
+		log.Fatalf("Failed to initialize Gemini Vision client: %v", err)
+	}
+
+	// 5. Initialize Shared ADK Agent & Runner (backed by Firestore SessionService & MemoryService)
+	adkSvc, err := agent.NewADKService(
+		ctx,
+		cfg.ProjectID,
+		cfg.Location,
+		repo,
+		stateStore,
+		sessionSvc,
+		memorySvc,
+		nil,
+	)
+	if err != nil {
+		log.Fatalf("Failed to initialize ADK Agent service: %v", err)
+	}
+
+	// 6. Initialize LINE Messaging API client & BotHandler
+	lineMessenger, err := bot.NewSDKLineMessenger(cfg.ChannelAccessToken)
+	if err != nil {
+		log.Fatalf("Failed to initialize LINE Messaging API client: %v", err)
+	}
+	handler := bot.NewBotHandler(lineMessenger, repo, stateStore, visionCli, adkSvc)
+
+	// 7. Setup HTTP Routes (matching FastAPI GET / and POST /)
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           mux,
+		Handler:           newServerMux(cfg.ChannelSecret, handler),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
