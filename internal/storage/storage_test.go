@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -207,97 +209,336 @@ func TestStoreRepository_RemoveRedundantData_Normalized(t *testing.T) {
 	}
 }
 
+// fakeCardStore is an in-memory thread-safe CardStore fake for testing Firestore-backed repository behavior.
+type fakeCardStore struct {
+	mu           sync.Mutex
+	cards        map[string]map[string]models.Namecard
+	migrated     map[string]time.Time
+	getCounts    map[string]int
+	setCounts    map[string]int
+	deleteCounts map[string]int
+	markCounts   map[string]int
+	idSeq        int
+}
+
+func newFakeCardStore() *fakeCardStore {
+	return &fakeCardStore{
+		cards:        make(map[string]map[string]models.Namecard),
+		migrated:     make(map[string]time.Time),
+		getCounts:    make(map[string]int),
+		setCounts:    make(map[string]int),
+		deleteCounts: make(map[string]int),
+		markCounts:   make(map[string]int),
+	}
+}
+
+func (f *fakeCardStore) GetUserCards(_ context.Context, userID string) (map[string]models.Namecard, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getCounts[userID]++
+	return cloneCardMap(f.cards[userID]), nil
+}
+
+func (f *fakeCardStore) NewCardID(_ string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.idSeq++
+	return fmt.Sprintf("fs-auto-%d", f.idSeq)
+}
+
+func (f *fakeCardStore) SetCard(_ context.Context, userID, cardID string, card models.Namecard) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cards[userID] == nil {
+		f.cards[userID] = make(map[string]models.Namecard)
+	}
+	f.cards[userID][cardID] = card
+	f.setCounts[userID]++
+	return nil
+}
+
+func (f *fakeCardStore) DeleteCard(_ context.Context, userID, cardID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.cards[userID], cardID)
+	f.deleteCounts[userID]++
+	return nil
+}
+
+func (f *fakeCardStore) IsMigratedFromRTDB(_ context.Context, userID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.migrated[userID]
+	return ok, nil
+}
+
+func (f *fakeCardStore) MarkMigratedFromRTDB(_ context.Context, userID string, migratedAt time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.migrated[userID] = migratedAt
+	f.markCounts[userID]++
+	return nil
+}
+
+// fakeLegacyCardReader is a thread-safe read-only RTDB fake for testing lazy and batch migration.
+type fakeLegacyCardReader struct {
+	mu        sync.Mutex
+	users     map[string]map[string]models.Namecard
+	getCounts map[string]int
+	readDelay time.Duration
+}
+
+func newFakeLegacyCardReader(users map[string]map[string]models.Namecard) *fakeLegacyCardReader {
+	return &fakeLegacyCardReader{
+		users:     users,
+		getCounts: make(map[string]int),
+	}
+}
+
+func (f *fakeLegacyCardReader) GetUserCards(_ context.Context, userID string) (map[string]models.Namecard, error) {
+	if f.readDelay > 0 {
+		time.Sleep(f.readDelay)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getCounts[userID]++
+	return cloneCardMap(f.users[userID]), nil
+}
+
+func (f *fakeLegacyCardReader) GetAllUsersCards(_ context.Context) (map[string]map[string]models.Namecard, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]map[string]models.Namecard, len(f.users))
+	for uid, cards := range f.users {
+		out[uid] = cloneCardMap(cards)
+	}
+	return out, nil
+}
+
 func TestStoreRepository_CacheTTLAndInvalidation(t *testing.T) {
 	ctx := context.Background()
-	repo := NewStoreRepository(nil, nil, nil, "test-bucket")
+	fs := newFakeCardStore()
+	fs.cards["user-1"] = map[string]models.Namecard{
+		"c1": {CardID: "c1", Name: "王大明", Company: "Google", Email: "daming@google.com"},
+	}
+	fs.cards["user-2"] = map[string]models.Namecard{
+		"c2": {CardID: "c2", Name: "陳小美", Company: "Meta", Email: "amy@meta.com"},
+	}
 
+	repo := NewStoreRepositoryWithStores(fs, nil, nil, "test-bucket")
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	repo.nowFunc = func() time.Time { return now }
 
-	remoteData := map[string]map[string]models.Namecard{
-		"user-1": {
-			"c1": {CardID: "c1", Name: "王大明", Company: "Google", Email: "daming@google.com"},
-		},
-		"user-2": {
-			"c2": {CardID: "c2", Name: "陳小美", Company: "Meta", Email: "amy@meta.com"},
-		},
-	}
-	loadCounts := map[string]int{}
-	repo.remoteLoader = func(_ context.Context, userID string) (map[string]models.Namecard, bool) {
-		loadCounts[userID]++
-		return cloneCardMap(remoteData[userID]), true
-	}
-
-	// 1. First read loads from remote; subsequent GetAllCards and CheckIfCardExists within TTL hit cache
+	// 1. First read loads from Firestore; subsequent GetAllCards and CheckIfCardExists within TTL hit cache
 	if got := len(repo.GetAllCards(ctx, "user-1")); got != 1 {
 		t.Fatalf("expected 1 card, got %d", got)
 	}
-	if loadCounts["user-1"] != 1 {
-		t.Fatalf("expected 1 remote load, got %d", loadCounts["user-1"])
+	if fs.getCounts["user-1"] != 1 {
+		t.Fatalf("expected 1 Firestore load, got %d", fs.getCounts["user-1"])
 	}
 	_ = repo.GetAllCards(ctx, "user-1")
 	if existing := repo.CheckIfCardExists(ctx, models.Namecard{Email: "DAMING@google.com"}, "user-1"); existing != "c1" {
 		t.Errorf("expected CheckIfCardExists to hit cached card c1, got %q", existing)
 	}
-	if loadCounts["user-1"] != 1 {
-		t.Errorf("expected cache hit for GetAllCards and CheckIfCardExists, got %d remote loads", loadCounts["user-1"])
+	if fs.getCounts["user-1"] != 1 {
+		t.Errorf("expected cache hit for GetAllCards and CheckIfCardExists, got %d Firestore loads", fs.getCounts["user-1"])
 	}
 
 	// Populate user-2 cache as well
 	_ = repo.GetAllCards(ctx, "user-2")
-	if loadCounts["user-2"] != 1 {
-		t.Fatalf("expected 1 remote load for user-2, got %d", loadCounts["user-2"])
+	if fs.getCounts["user-2"] != 1 {
+		t.Fatalf("expected 1 Firestore load for user-2, got %d", fs.getCounts["user-2"])
 	}
 
 	// 2. Advancing time past TTL expires cache
 	now = now.Add(DefaultCacheTTL + time.Second)
 	_ = repo.CheckIfCardExists(ctx, models.Namecard{Email: "daming@google.com"}, "user-1")
-	if loadCounts["user-1"] != 2 {
-		t.Errorf("expected cache miss after TTL expiry, got %d remote loads", loadCounts["user-1"])
+	if fs.getCounts["user-1"] != 2 {
+		t.Errorf("expected cache miss after TTL expiry, got %d Firestore loads", fs.getCounts["user-1"])
 	}
 
 	// Refresh user-2 cache at new timestamp
 	_ = repo.GetAllCards(ctx, "user-2")
-	if loadCounts["user-2"] != 2 {
-		t.Fatalf("expected 2 remote loads for user-2, got %d", loadCounts["user-2"])
+	if fs.getCounts["user-2"] != 2 {
+		t.Fatalf("expected 2 Firestore loads for user-2, got %d", fs.getCounts["user-2"])
 	}
 
 	// 3. AddNamecard invalidates user-1 cache only (not user-2)
 	repo.AddNamecard(ctx, models.Namecard{CardID: "c3", Name: "新聯絡人", Email: "new@example.com"}, "user-1")
 	_ = repo.GetAllCards(ctx, "user-1")
-	if loadCounts["user-1"] != 3 {
-		t.Errorf("expected cache invalidation after AddNamecard, got %d remote loads", loadCounts["user-1"])
+	if fs.getCounts["user-1"] != 3 {
+		t.Errorf("expected cache invalidation after AddNamecard, got %d Firestore loads", fs.getCounts["user-1"])
 	}
 	_ = repo.GetAllCards(ctx, "user-2")
-	if loadCounts["user-2"] != 2 {
-		t.Errorf("expected user-2 cache to remain valid, got %d remote loads", loadCounts["user-2"])
+	if fs.getCounts["user-2"] != 2 {
+		t.Errorf("expected user-2 cache to remain valid, got %d Firestore loads", fs.getCounts["user-2"])
 	}
 
 	// 4. UpdateNamecard invalidates cache
 	repo.UpdateNamecard(ctx, "user-1", "c1", models.Namecard{Name: "王大明更新", Company: "Google", Email: "daming@google.com"})
 	_ = repo.GetAllCards(ctx, "user-1")
-	if loadCounts["user-1"] != 4 {
-		t.Errorf("expected cache invalidation after UpdateNamecard, got %d remote loads", loadCounts["user-1"])
+	if fs.getCounts["user-1"] != 4 {
+		t.Errorf("expected cache invalidation after UpdateNamecard, got %d Firestore loads", fs.getCounts["user-1"])
 	}
 
 	// 5. UpdateNamecardField invalidates cache
 	repo.UpdateNamecardField(ctx, "user-1", "c1", "title", "Staff Engineer")
 	_ = repo.GetAllCards(ctx, "user-1")
-	if loadCounts["user-1"] != 5 {
-		t.Errorf("expected cache invalidation after UpdateNamecardField, got %d remote loads", loadCounts["user-1"])
+	if fs.getCounts["user-1"] != 5 {
+		t.Errorf("expected cache invalidation after UpdateNamecardField, got %d Firestore loads", fs.getCounts["user-1"])
 	}
 
 	// 6. UpdateNamecardMemo invalidates cache
 	repo.UpdateNamecardMemo(ctx, "c1", "user-1", "updated memo")
 	_ = repo.GetAllCards(ctx, "user-1")
-	if loadCounts["user-1"] != 6 {
-		t.Errorf("expected cache invalidation after UpdateNamecardMemo, got %d remote loads", loadCounts["user-1"])
+	if fs.getCounts["user-1"] != 6 {
+		t.Errorf("expected cache invalidation after UpdateNamecardMemo, got %d Firestore loads", fs.getCounts["user-1"])
 	}
 
 	// 7. RemoveRedundantData invalidates cache
 	repo.RemoveRedundantData(ctx, "user-1")
 	_ = repo.GetAllCards(ctx, "user-1")
-	if loadCounts["user-1"] != 7 {
-		t.Errorf("expected cache invalidation after RemoveRedundantData, got %d remote loads", loadCounts["user-1"])
+	if fs.getCounts["user-1"] != 7 {
+		t.Errorf("expected cache invalidation after RemoveRedundantData, got %d Firestore loads", fs.getCounts["user-1"])
+	}
+}
+
+func TestStoreRepository_LazyMigrationOnceAndNoOverwrite(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeCardStore()
+	fs.cards["u1"] = map[string]models.Namecard{
+		"-shared": {CardID: "-shared", Name: "Firestore Newer", Company: "FS Corp", Email: "fs@example.com"},
+	}
+
+	legacy := newFakeLegacyCardReader(map[string]map[string]models.Namecard{
+		"u1": {
+			"-shared":  {CardID: "-shared", Name: "RTDB Older", Company: "Old Corp", Email: "old@example.com"},
+			"-legacy1": {CardID: "-legacy1", Name: "Legacy Only", Company: "Legacy Inc", Email: "legacy@example.com"},
+		},
+	})
+
+	repo := NewStoreRepositoryWithStores(fs, legacy, nil, "test-bucket")
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	repo.nowFunc = func() time.Time { return now }
+
+	// First read triggers lazy migration
+	cards := repo.GetAllCards(ctx, "u1")
+	if len(cards) != 2 {
+		t.Fatalf("expected 2 cards after lazy migration, got %d", len(cards))
+	}
+	if cards["-shared"].Name != "Firestore Newer" {
+		t.Errorf("expected existing Firestore card not to be overwritten, got %+v", cards["-shared"])
+	}
+	if cards["-legacy1"].Name != "Legacy Only" || cards["-legacy1"].CardID != "-legacy1" {
+		t.Errorf("expected -legacy1 to be migrated with same card_id, got %+v", cards["-legacy1"])
+	}
+	if legacy.getCounts["u1"] != 1 {
+		t.Errorf("expected RTDB to be read once, got %d", legacy.getCounts["u1"])
+	}
+	if fs.markCounts["u1"] != 1 {
+		t.Errorf("expected migration marker to be written once, got %d", fs.markCounts["u1"])
+	}
+
+	// Expire cache and read again -> must NOT touch RTDB again
+	now = now.Add(DefaultCacheTTL + time.Second)
+	cards2 := repo.GetAllCards(ctx, "u1")
+	if len(cards2) != 2 {
+		t.Fatalf("expected 2 cards after TTL expiry, got %d", len(cards2))
+	}
+	if legacy.getCounts["u1"] != 1 {
+		t.Errorf("expected RTDB NOT to be read again after migration, got %d", legacy.getCounts["u1"])
+	}
+
+	// Simulate fresh server restart (new StoreRepository with same Firestore + RTDB) -> sees marker, never reads RTDB
+	repoRestarted := NewStoreRepositoryWithStores(fs, legacy, nil, "test-bucket")
+	cards3 := repoRestarted.GetAllCards(ctx, "u1")
+	if len(cards3) != 2 {
+		t.Fatalf("expected 2 cards after restart, got %d", len(cards3))
+	}
+	if legacy.getCounts["u1"] != 1 {
+		t.Errorf("expected restarted repo to honor Firestore marker and not read RTDB, got %d", legacy.getCounts["u1"])
+	}
+}
+
+func TestStoreRepository_LazyMigrationConcurrentNoDuplicate(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeCardStore()
+	legacy := newFakeLegacyCardReader(map[string]map[string]models.Namecard{
+		"u-conc": {
+			"-c1": {CardID: "-c1", Name: "Concurrent Card", Email: "conc@example.com"},
+		},
+	})
+	legacy.readDelay = 20 * time.Millisecond
+
+	repo := NewStoreRepositoryWithStores(fs, legacy, nil, "test-bucket")
+
+	const goroutines = 12
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			cards := repo.GetAllCards(ctx, "u-conc")
+			if len(cards) != 1 || cards["-c1"].Name != "Concurrent Card" {
+				t.Errorf("unexpected cards from concurrent GetAllCards: %+v", cards)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if legacy.getCounts["u-conc"] != 1 {
+		t.Errorf("expected concurrent requests to read RTDB only once, got %d", legacy.getCounts["u-conc"])
+	}
+	if fs.markCounts["u-conc"] != 1 {
+		t.Errorf("expected migration marker to be set only once, got %d", fs.markCounts["u-conc"])
+	}
+}
+
+func TestStoreRepository_WritesOnlyFirestoreAndNeverRTDB(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeCardStore()
+	legacy := newFakeLegacyCardReader(map[string]map[string]models.Namecard{
+		"u-write": {
+			"-dup1": {CardID: "-dup1", Name: "王大明", Company: "Google", Email: "daming@google.com"},
+			"-dup2": {CardID: "-dup2", Name: "王大明", Company: "Google", Email: "DAMING@google.com"},
+		},
+	})
+
+	repo := NewStoreRepositoryWithStores(fs, legacy, nil, "test-bucket")
+
+	// AddNamecard uses Firestore auto ID and writes only to Firestore
+	newID := repo.AddNamecard(ctx, models.Namecard{Name: "新名片", Email: "new@example.com"}, "u-write")
+	if !strings.HasPrefix(newID, "fs-auto-") {
+		t.Errorf("expected Firestore auto-generated ID, got %q", newID)
+	}
+	if _, existsInFS := fs.cards["u-write"][newID]; !existsInFS {
+		t.Errorf("expected new card %q to be written to Firestore", newID)
+	}
+	if _, existsInRTDB := legacy.users["u-write"][newID]; existsInRTDB {
+		t.Errorf("new card must NOT be written to RTDB")
+	}
+
+	// RemoveRedundantData triggers lazy migration then deletes duplicate from Firestore only, never RTDB
+	repo.RemoveRedundantData(ctx, "u-write")
+	if len(fs.cards["u-write"]) != 2 {
+		t.Errorf("expected 2 cards left in Firestore (1 deduped + 1 new), got %d", len(fs.cards["u-write"]))
+	}
+	if len(legacy.users["u-write"]) != 2 {
+		t.Errorf("RTDB cards must NEVER be deleted by RemoveRedundantData, got %d", len(legacy.users["u-write"]))
+	}
+}
+
+func TestStoreRepository_WithoutRTDB(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeCardStore()
+	repo := NewStoreRepositoryWithStores(fs, nil, nil, "test-bucket")
+
+	cid := repo.AddNamecard(ctx, models.Namecard{Name: "No RTDB", Email: "nortdb@example.com"}, "u-nortdb")
+	cards := repo.GetAllCards(ctx, "u-nortdb")
+	if len(cards) != 1 || cards[cid].Name != "No RTDB" {
+		t.Errorf("unexpected cards when RTDB is nil: %+v", cards)
+	}
+	if fs.markCounts["u-nortdb"] != 0 {
+		t.Errorf("expected no migration marker when RTDB is nil, got %d", fs.markCounts["u-nortdb"])
 	}
 }

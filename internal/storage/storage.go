@@ -43,16 +43,20 @@ type cardCacheEntry struct {
 	expiresAt time.Time
 }
 
-// StoreRepository implements CardRepository using Shared Memory + Cloud Firestore (and optional Firebase RTDB + Cloud Storage).
+// StoreRepository implements CardRepository using Shared Memory + Cloud Firestore (with optional read-only RTDB lazy migration + Cloud Storage).
 type StoreRepository struct {
 	mu            sync.RWMutex
 	memCards      map[string]map[string]models.Namecard
 	cardCache     map[string]cardCacheEntry
 	cacheTTL      time.Duration
 	nowFunc       func() time.Time
-	remoteLoader  func(ctx context.Context, userID string) (map[string]models.Namecard, bool)
-	firestoreCli  *firestore.Client
-	rtdbCli       *db.Client
+	migratedUsers map[string]bool
+
+	migMu        sync.Mutex
+	userMigLocks map[string]*sync.Mutex
+
+	primary       CardStore
+	legacy        LegacyCardReader
 	storageBucket *gcs.BucketHandle
 	bucketName    string
 	UploadQRFunc  func(ctx context.Context, pngBytes []byte, userID, cardID string) string
@@ -60,13 +64,28 @@ type StoreRepository struct {
 
 // NewStoreRepository creates a StoreRepository. If cloud clients are nil, it operates in shared-memory mode.
 func NewStoreRepository(fsClient *firestore.Client, rtdbClient *db.Client, bucket *gcs.BucketHandle, bucketName string) *StoreRepository {
+	var primary CardStore
+	if fsClient != nil {
+		primary = NewFirestoreCardStore(fsClient)
+	}
+	var legacy LegacyCardReader
+	if rtdbClient != nil {
+		legacy = NewRTDBCardReader(rtdbClient)
+	}
+	return NewStoreRepositoryWithStores(primary, legacy, bucket, bucketName)
+}
+
+// NewStoreRepositoryWithStores creates a StoreRepository backed by the given CardStore and optional LegacyCardReader.
+func NewStoreRepositoryWithStores(primary CardStore, legacy LegacyCardReader, bucket *gcs.BucketHandle, bucketName string) *StoreRepository {
 	return &StoreRepository{
 		memCards:      make(map[string]map[string]models.Namecard),
 		cardCache:     make(map[string]cardCacheEntry),
 		cacheTTL:      DefaultCacheTTL,
 		nowFunc:       time.Now,
-		firestoreCli:  fsClient,
-		rtdbCli:       rtdbClient,
+		migratedUsers: make(map[string]bool),
+		userMigLocks:  make(map[string]*sync.Mutex),
+		primary:       primary,
+		legacy:        legacy,
 		storageBucket: bucket,
 		bucketName:    bucketName,
 	}
@@ -175,60 +194,86 @@ func (r *StoreRepository) invalidateCache(userID string) {
 	r.mu.Unlock()
 }
 
+func (r *StoreRepository) getUserMigrationLock(userID string) *sync.Mutex {
+	r.migMu.Lock()
+	defer r.migMu.Unlock()
+	if r.userMigLocks == nil {
+		r.userMigLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := r.userMigLocks[userID]
+	if !ok {
+		mu = &sync.Mutex{}
+		r.userMigLocks[userID] = mu
+	}
+	return mu
+}
+
+func (r *StoreRepository) isMigratedLocal(userID string) bool {
+	r.mu.RLock()
+	migrated := r.migratedUsers[userID]
+	r.mu.RUnlock()
+	return migrated
+}
+
+func (r *StoreRepository) markMigratedLocal(userID string) {
+	r.mu.Lock()
+	if r.migratedUsers == nil {
+		r.migratedUsers = make(map[string]bool)
+	}
+	r.migratedUsers[userID] = true
+	r.mu.Unlock()
+}
+
+// ensureUserMigrated lazily migrates a user's legacy RTDB cards into Firestore at most once.
+// Concurrent requests for the same user are serialized by a per-user mutex.
+func (r *StoreRepository) ensureUserMigrated(ctx context.Context, userID string) {
+	if r.primary == nil || r.legacy == nil || r.isMigratedLocal(userID) {
+		return
+	}
+
+	userMu := r.getUserMigrationLock(userID)
+	userMu.Lock()
+	defer userMu.Unlock()
+
+	if r.isMigratedLocal(userID) {
+		return
+	}
+
+	res, err := MigrateUserFromRTDB(ctx, r.primary, r.legacy, userID, false, r.now)
+	if err != nil {
+		log.Printf("storage.ensureUserMigrated: lazy migration failed (userID=%s): %v", userID, err)
+		return
+	}
+	if res.AlreadyMigrated || res.MarkedMigrated {
+		r.markMigratedLocal(userID)
+	}
+	if res.MarkedMigrated {
+		r.invalidateCache(userID)
+	}
+}
+
 func (r *StoreRepository) GetAllCards(ctx context.Context, userID string) map[string]models.Namecard {
 	// 0. Check per-user short-TTL in-memory cache first
 	if cached, ok := r.getCachedCards(userID); ok {
 		return cached
 	}
 
-	// Optional remote loader hook (used in unit tests to verify cloud-backed cache behavior)
-	if r.remoteLoader != nil {
-		if res, ok := r.remoteLoader(ctx, userID); ok {
+	// 1. Firestore-primary read with one-time per-user lazy migration from RTDB
+	if r.primary != nil {
+		if r.legacy != nil {
+			r.ensureUserMigrated(ctx, userID)
+		}
+		res, err := r.primary.GetUserCards(ctx, userID)
+		if err != nil {
+			log.Printf("storage.GetAllCards: Firestore list failed (userID=%s): %v", userID, err)
+		} else {
 			r.cacheUserCards(userID, res)
 			r.setCachedCards(userID, res)
 			return cloneCardMap(res)
 		}
 	}
 
-	// 1. Try Firebase RTDB if configured (preserves backward compatibility with existing Python data)
-	if r.rtdbCli != nil {
-		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s", config.NamecardPath, userID))
-		var raw map[string]map[string]any
-		if err := ref.Get(ctx, &raw); err != nil {
-			log.Printf("storage.GetAllCards: RTDB get failed (userID=%s): %v", userID, err)
-		} else if len(raw) > 0 {
-			res := make(map[string]models.Namecard, len(raw))
-			for cid, data := range raw {
-				card := models.NamecardFromMap(data)
-				card.CardID = cid
-				res[cid] = card
-			}
-			r.cacheUserCards(userID, res)
-			r.setCachedCards(userID, res)
-			return res
-		}
-	}
-
-	// 2. Try Cloud Firestore
-	if r.firestoreCli != nil {
-		col := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards")
-		snaps, err := col.Documents(ctx).GetAll()
-		if err != nil {
-			log.Printf("storage.GetAllCards: Firestore list failed (userID=%s): %v", userID, err)
-		} else if len(snaps) > 0 {
-			res := make(map[string]models.Namecard, len(snaps))
-			for _, s := range snaps {
-				card := models.NamecardFromMap(s.Data())
-				card.CardID = s.Ref.ID
-				res[s.Ref.ID] = card
-			}
-			r.cacheUserCards(userID, res)
-			r.setCachedCards(userID, res)
-			return res
-		}
-	}
-
-	// 3. Fallback to shared in-memory cache
+	// 2. Fallback to shared in-memory store
 	r.mu.RLock()
 	copied := cloneCardMap(r.memCards[userID])
 	r.mu.RUnlock()
@@ -270,29 +315,21 @@ func (r *StoreRepository) GetNameFromCard(ctx context.Context, userID, cardID st
 
 func (r *StoreRepository) AddNamecard(ctx context.Context, card models.Namecard, userID string) string {
 	if card.CreatedAt == "" {
-		card.CreatedAt = time.Now().Format(time.RFC3339)
+		card.CreatedAt = r.now().Format(time.RFC3339)
 	}
 	cardID := card.CardID
 	if cardID == "" {
-		cardID = "-" + strings.ReplaceAll(uuid.NewString()[:16], "-", "")
+		if r.primary != nil {
+			cardID = r.primary.NewCardID(userID)
+		} else {
+			cardID = "-" + strings.ReplaceAll(uuid.NewString()[:16], "-", "")
+		}
 	}
 	card.CardID = cardID
 
-	// Save to RTDB if configured
-	if r.rtdbCli != nil {
-		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s", config.NamecardPath, userID))
-		if pushRef, err := ref.Push(ctx, card.ToMap()); err != nil {
-			log.Printf("storage.AddNamecard: RTDB push failed (userID=%s cardID=%s): %v", userID, cardID, err)
-		} else if pushRef.Key != "" {
-			cardID = pushRef.Key
-			card.CardID = cardID
-		}
-	}
-
-	// Save to Firestore if configured
-	if r.firestoreCli != nil {
-		docRef := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards").Doc(cardID)
-		if _, err := docRef.Set(ctx, card.ToMap()); err != nil {
+	// Save to Firestore only (never write to legacy RTDB)
+	if r.primary != nil {
+		if err := r.primary.SetCard(ctx, userID, cardID, card); err != nil {
 			log.Printf("storage.AddNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
 		}
 	}
@@ -321,22 +358,8 @@ func (r *StoreRepository) UpdateNamecard(ctx context.Context, userID, cardID str
 	existing.Phone = updated.Phone
 	existing.Email = updated.Email
 
-	if r.rtdbCli != nil {
-		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s/%s", config.NamecardPath, userID, cardID))
-		if err := ref.Update(ctx, map[string]any{
-			"name":    existing.Name,
-			"title":   existing.Title,
-			"company": existing.Company,
-			"address": existing.Address,
-			"phone":   existing.Phone,
-			"email":   existing.Email,
-		}); err != nil {
-			log.Printf("storage.UpdateNamecard: RTDB update failed (userID=%s cardID=%s): %v", userID, cardID, err)
-		}
-	}
-	if r.firestoreCli != nil {
-		docRef := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards").Doc(cardID)
-		if _, err := docRef.Set(ctx, existing.ToMap()); err != nil {
+	if r.primary != nil {
+		if err := r.primary.SetCard(ctx, userID, cardID, *existing); err != nil {
 			log.Printf("storage.UpdateNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
 		}
 	}
@@ -379,15 +402,8 @@ func (r *StoreRepository) UpdateNamecardField(ctx context.Context, userID, cardI
 		return false
 	}
 
-	if r.rtdbCli != nil {
-		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s/%s", config.NamecardPath, userID, cardID))
-		if err := ref.Update(ctx, map[string]any{field: value}); err != nil {
-			log.Printf("storage.UpdateNamecardField: RTDB update failed (userID=%s cardID=%s field=%s): %v", userID, cardID, field, err)
-		}
-	}
-	if r.firestoreCli != nil {
-		docRef := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards").Doc(cardID)
-		if _, err := docRef.Set(ctx, card.ToMap()); err != nil {
+	if r.primary != nil {
+		if err := r.primary.SetCard(ctx, userID, cardID, *card); err != nil {
 			log.Printf("storage.UpdateNamecardField: Firestore set failed (userID=%s cardID=%s field=%s): %v", userID, cardID, field, err)
 		}
 	}
@@ -437,16 +453,9 @@ func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string
 			}
 		}
 		if isDup {
-			// Delete duplicate
-			if r.rtdbCli != nil {
-				ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s/%s", config.NamecardPath, userID, cid))
-				if err := ref.Delete(ctx); err != nil {
-					log.Printf("storage.RemoveRedundantData: RTDB delete failed (userID=%s cardID=%s): %v", userID, cid, err)
-				}
-			}
-			if r.firestoreCli != nil {
-				docRef := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards").Doc(cid)
-				if _, err := docRef.Delete(ctx); err != nil {
+			// Delete duplicate from Firestore only (never delete from legacy RTDB)
+			if r.primary != nil {
+				if err := r.primary.DeleteCard(ctx, userID, cid); err != nil {
 					log.Printf("storage.RemoveRedundantData: Firestore delete failed (userID=%s cardID=%s): %v", userID, cid, err)
 				}
 			}
