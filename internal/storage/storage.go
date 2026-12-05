@@ -35,10 +35,22 @@ type CardRepository interface {
 	UploadQRCodeToStorage(ctx context.Context, pngBytes []byte, userID, cardID string) string
 }
 
+// DefaultCacheTTL is the default time-to-live for per-user in-memory card cache.
+const DefaultCacheTTL = 30 * time.Second
+
+type cardCacheEntry struct {
+	cards     map[string]models.Namecard
+	expiresAt time.Time
+}
+
 // StoreRepository implements CardRepository using Shared Memory + Cloud Firestore (and optional Firebase RTDB + Cloud Storage).
 type StoreRepository struct {
 	mu            sync.RWMutex
 	memCards      map[string]map[string]models.Namecard
+	cardCache     map[string]cardCacheEntry
+	cacheTTL      time.Duration
+	nowFunc       func() time.Time
+	remoteLoader  func(ctx context.Context, userID string) (map[string]models.Namecard, bool)
 	firestoreCli  *firestore.Client
 	rtdbCli       *db.Client
 	storageBucket *gcs.BucketHandle
@@ -50,6 +62,9 @@ type StoreRepository struct {
 func NewStoreRepository(fsClient *firestore.Client, rtdbClient *db.Client, bucket *gcs.BucketHandle, bucketName string) *StoreRepository {
 	return &StoreRepository{
 		memCards:      make(map[string]map[string]models.Namecard),
+		cardCache:     make(map[string]cardCacheEntry),
+		cacheTTL:      DefaultCacheTTL,
+		nowFunc:       time.Now,
 		firestoreCli:  fsClient,
 		rtdbCli:       rtdbClient,
 		storageBucket: bucket,
@@ -106,7 +121,75 @@ func InitCloudClients(ctx context.Context, cfg *config.Config) (*firestore.Clien
 	return fsClient, rtdbClient, bucketHandle, nil
 }
 
+func (r *StoreRepository) now() time.Time {
+	if r.nowFunc != nil {
+		return r.nowFunc()
+	}
+	return time.Now()
+}
+
+func cloneCardMap(src map[string]models.Namecard) map[string]models.Namecard {
+	if len(src) == 0 {
+		return map[string]models.Namecard{}
+	}
+	dst := make(map[string]models.Namecard, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func (r *StoreRepository) getCachedCards(userID string) (map[string]models.Namecard, bool) {
+	if r.cacheTTL <= 0 {
+		return nil, false
+	}
+	r.mu.RLock()
+	entry, ok := r.cardCache[userID]
+	if !ok || !r.now().Before(entry.expiresAt) {
+		r.mu.RUnlock()
+		return nil, false
+	}
+	copied := cloneCardMap(entry.cards)
+	r.mu.RUnlock()
+	return copied, true
+}
+
+func (r *StoreRepository) setCachedCards(userID string, cards map[string]models.Namecard) {
+	if r.cacheTTL <= 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.cardCache == nil {
+		r.cardCache = make(map[string]cardCacheEntry)
+	}
+	r.cardCache[userID] = cardCacheEntry{
+		cards:     cloneCardMap(cards),
+		expiresAt: r.now().Add(r.cacheTTL),
+	}
+	r.mu.Unlock()
+}
+
+func (r *StoreRepository) invalidateCache(userID string) {
+	r.mu.Lock()
+	delete(r.cardCache, userID)
+	r.mu.Unlock()
+}
+
 func (r *StoreRepository) GetAllCards(ctx context.Context, userID string) map[string]models.Namecard {
+	// 0. Check per-user short-TTL in-memory cache first
+	if cached, ok := r.getCachedCards(userID); ok {
+		return cached
+	}
+
+	// Optional remote loader hook (used in unit tests to verify cloud-backed cache behavior)
+	if r.remoteLoader != nil {
+		if res, ok := r.remoteLoader(ctx, userID); ok {
+			r.cacheUserCards(userID, res)
+			r.setCachedCards(userID, res)
+			return cloneCardMap(res)
+		}
+	}
+
 	// 1. Try Firebase RTDB if configured (preserves backward compatibility with existing Python data)
 	if r.rtdbCli != nil {
 		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s", config.NamecardPath, userID))
@@ -121,6 +204,7 @@ func (r *StoreRepository) GetAllCards(ctx context.Context, userID string) map[st
 				res[cid] = card
 			}
 			r.cacheUserCards(userID, res)
+			r.setCachedCards(userID, res)
 			return res
 		}
 	}
@@ -139,21 +223,16 @@ func (r *StoreRepository) GetAllCards(ctx context.Context, userID string) map[st
 				res[s.Ref.ID] = card
 			}
 			r.cacheUserCards(userID, res)
+			r.setCachedCards(userID, res)
 			return res
 		}
 	}
 
 	// 3. Fallback to shared in-memory cache
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	userMap := r.memCards[userID]
-	if userMap == nil {
-		return map[string]models.Namecard{}
-	}
-	copied := make(map[string]models.Namecard, len(userMap))
-	for k, v := range userMap {
-		copied[k] = v
-	}
+	copied := cloneCardMap(r.memCards[userID])
+	r.mu.RUnlock()
+	r.setCachedCards(userID, copied)
 	return copied
 }
 
@@ -218,12 +297,13 @@ func (r *StoreRepository) AddNamecard(ctx context.Context, card models.Namecard,
 		}
 	}
 
-	// Save to shared memory
+	// Save to shared memory and invalidate TTL cache
 	r.mu.Lock()
 	if r.memCards[userID] == nil {
 		r.memCards[userID] = make(map[string]models.Namecard)
 	}
 	r.memCards[userID][cardID] = card
+	delete(r.cardCache, userID)
 	r.mu.Unlock()
 
 	return cardID
@@ -266,6 +346,7 @@ func (r *StoreRepository) UpdateNamecard(ctx context.Context, userID, cardID str
 		r.memCards[userID] = make(map[string]models.Namecard)
 	}
 	r.memCards[userID][cardID] = *existing
+	delete(r.cardCache, userID)
 	r.mu.Unlock()
 	return true
 }
@@ -316,6 +397,7 @@ func (r *StoreRepository) UpdateNamecardField(ctx context.Context, userID, cardI
 		r.memCards[userID] = make(map[string]models.Namecard)
 	}
 	r.memCards[userID][cardID] = *card
+	delete(r.cardCache, userID)
 	r.mu.Unlock()
 	return true
 }
@@ -335,6 +417,8 @@ func (r *StoreRepository) CheckIfCardExists(ctx context.Context, card models.Nam
 }
 
 func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string) {
+	defer r.invalidateCache(userID)
+
 	all := r.GetAllCards(ctx, userID)
 	if len(all) <= 1 {
 		return

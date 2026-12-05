@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"testing"
 
@@ -96,5 +97,232 @@ func TestADKService_RunQueryWithFunctionToolsAndFirestoreSession(t *testing.T) {
 	}
 	if len(res.FoundCardIDs) != 1 || res.FoundCardIDs[0] != "card_123" {
 		t.Errorf("expected FoundCardIDs=[card_123], got %v", res.FoundCardIDs)
+	}
+}
+
+func TestSearchNamecards(t *testing.T) {
+	ctx := context.Background()
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	const userID = "user-search"
+
+	repo.AddNamecard(ctx, models.Namecard{
+		CardID:  "c1",
+		Name:    "王 大 明",
+		Title:   "資深工程師",
+		Company: "Ｇｏｏｇｌｅ　Ｔａｉｗａｎ",
+		Phone:   "#886-02-1234-5678,101",
+		Email:   "David.Wang@Google.com",
+		Memo:    "在 GDG Taipei 活動認識",
+	}, userID)
+	repo.AddNamecard(ctx, models.Namecard{
+		CardID:  "c2",
+		Name:    "陳小美",
+		Title:   "產品經理",
+		Company: "Meta Taiwan",
+		Phone:   "+886-0912-345-678",
+		Email:   "amy@meta.com",
+		Memo:    "合作提案窗口",
+	}, userID)
+
+	tests := []struct {
+		name      string
+		query     string
+		wantIDs   []string
+		wantTotal int
+	}{
+		{"match normalized name", "王大明", []string{"c1"}, 1},
+		{"match fullwidth company lowercase", "google", []string{"c1"}, 1},
+		{"match title", "產品經理", []string{"c2"}, 1},
+		{"match email case-insensitive", "david.wang@google.com", []string{"c1"}, 1},
+		{"match phone digits across formatting", "0912-345-678", []string{"c2"}, 1},
+		{"match phone substring", "021234", []string{"c1"}, 1},
+		{"match memo", "gdg taipei", []string{"c1"}, 1},
+		{"match multiple cards", "taiwan", []string{"c1", "c2"}, 2},
+		{"no match", "不存在的關鍵字", nil, 0},
+		{"empty query", "   ", nil, 0},
+		{"NA query", "N/A", nil, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cards, total := SearchNamecards(ctx, repo, userID, tt.query, 0)
+			if total != tt.wantTotal {
+				t.Fatalf("SearchNamecards(%q) total = %d, want %d", tt.query, total, tt.wantTotal)
+			}
+			if len(cards) != len(tt.wantIDs) {
+				t.Fatalf("SearchNamecards(%q) len(cards) = %d, want %d", tt.query, len(cards), len(tt.wantIDs))
+			}
+			gotSet := make(map[string]bool, len(cards))
+			for _, c := range cards {
+				gotSet[c.CardID] = true
+			}
+			for _, id := range tt.wantIDs {
+				if !gotSet[id] {
+					t.Errorf("SearchNamecards(%q) missing expected card %q", tt.query, id)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchNamecards_LimitTruncation(t *testing.T) {
+	ctx := context.Background()
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	const userID = "user-limit"
+
+	for i := 0; i < 60; i++ {
+		repo.AddNamecard(ctx, models.Namecard{
+			CardID:  fmt.Sprintf("card-%02d", i),
+			Name:    fmt.Sprintf("工程師%02d", i),
+			Company: "Tech Corp",
+		}, userID)
+	}
+
+	// Default limit (0 -> 10)
+	cards, total := SearchNamecards(ctx, repo, userID, "Tech", 0)
+	if total != 60 || len(cards) != DefaultSearchLimit {
+		t.Errorf("default limit: got len=%d total=%d, want len=%d total=60", len(cards), total, DefaultSearchLimit)
+	}
+
+	// Custom limit (3)
+	cards, total = SearchNamecards(ctx, repo, userID, "Tech", 3)
+	if total != 60 || len(cards) != 3 {
+		t.Errorf("custom limit 3: got len=%d total=%d, want len=3 total=60", len(cards), total)
+	}
+
+	// Limit above MaxSearchLimit capped at 50
+	cards, total = SearchNamecards(ctx, repo, userID, "Tech", 100)
+	if total != 60 || len(cards) != MaxSearchLimit {
+		t.Errorf("capped limit: got len=%d total=%d, want len=%d total=60", len(cards), total, MaxSearchLimit)
+	}
+}
+
+// inspectToolResponseModel calls a configured tool on turn 1, captures the FunctionResponse on turn 2,
+// and optionally calls display_namecard before returning a final text reply.
+type inspectToolResponseModel struct {
+	toolName     string
+	toolArgs     map[string]any
+	displayID    string
+	turn         int
+	toolResponse map[string]any
+}
+
+func (m *inspectToolResponseModel) Name() string { return "mock-inspect-model" }
+
+func (m *inspectToolResponseModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		m.turn++
+		switch m.turn {
+		case 1:
+			yield(&model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						genai.NewPartFromFunctionCall(m.toolName, m.toolArgs),
+					},
+				},
+			}, nil)
+		case 2:
+			for _, c := range req.Contents {
+				for _, p := range c.Parts {
+					if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == m.toolName {
+						m.toolResponse = p.FunctionResponse.Response
+					}
+				}
+			}
+			if m.displayID != "" {
+				yield(&model.LLMResponse{
+					Content: &genai.Content{
+						Role: genai.RoleModel,
+						Parts: []*genai.Part{
+							genai.NewPartFromFunctionCall("display_namecard", map[string]any{
+								"card_id": m.displayID,
+							}),
+						},
+					},
+				}, nil)
+				return
+			}
+			yield(&model.LLMResponse{
+				Content: genai.NewContentFromText("完成查詢", genai.RoleModel),
+			}, nil)
+		default:
+			yield(&model.LLMResponse{
+				Content: genai.NewContentFromText("已為您找到名片！", genai.RoleModel),
+			}, nil)
+		}
+	}
+}
+
+func TestADKService_SearchNamecardsAndGetAllCap(t *testing.T) {
+	ctx := context.Background()
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	const userID = "user-cap"
+
+	for i := 0; i < 60; i++ {
+		repo.AddNamecard(ctx, models.Namecard{
+			CardID:  fmt.Sprintf("c-%02d", i),
+			Name:    fmt.Sprintf("聯絡人%02d", i),
+			Company: "Common Corp",
+		}, userID)
+	}
+	repo.AddNamecard(ctx, models.Namecard{
+		CardID:  "c-special",
+		Name:    "林特別",
+		Company: "Unique Labs",
+	}, userID)
+
+	// 1. Verify search_namecards returns only matching candidate, not all 61 cards
+	searchModel := &inspectToolResponseModel{
+		toolName:  "search_namecards",
+		toolArgs:  map[string]any{"query": "Unique", "limit": 5},
+		displayID: "c-special",
+	}
+	adkSearch, err := NewADKService(ctx, "test-project", "global", repo,
+		internalmem.NewUserStateStore(nil),
+		internalmem.NewFirestoreSessionService(nil),
+		internalmem.NewFirestoreMemoryService(nil),
+		searchModel,
+	)
+	if err != nil {
+		t.Fatalf("NewADKService failed: %v", err)
+	}
+	res, err := adkSearch.RunQuery(ctx, userID, "找 Unique Labs 的名片")
+	if err != nil {
+		t.Fatalf("RunQuery(search) failed: %v", err)
+	}
+	if len(res.FoundCardIDs) != 1 || res.FoundCardIDs[0] != "c-special" {
+		t.Errorf("expected FoundCardIDs=[c-special], got %v", res.FoundCardIDs)
+	}
+	if cards, ok := searchModel.toolResponse["cards"].([]any); !ok || len(cards) != 1 {
+		t.Errorf("expected search_namecards to return 1 card, got %#v", searchModel.toolResponse)
+	}
+
+	// 2. Verify get_all_namecards caps at MaxGetAllLimit (50) and reports total=61 & truncated=true
+	getAllModel := &inspectToolResponseModel{
+		toolName: "get_all_namecards",
+		toolArgs: map[string]any{},
+	}
+	adkGetAll, err := NewADKService(ctx, "test-project", "global", repo,
+		internalmem.NewUserStateStore(nil),
+		internalmem.NewFirestoreSessionService(nil),
+		internalmem.NewFirestoreMemoryService(nil),
+		getAllModel,
+	)
+	if err != nil {
+		t.Fatalf("NewADKService failed: %v", err)
+	}
+	if _, err := adkGetAll.RunQuery(ctx, userID, "列出全部名片"); err != nil {
+		t.Fatalf("RunQuery(get_all) failed: %v", err)
+	}
+	cards, ok := getAllModel.toolResponse["cards"].([]any)
+	if !ok || len(cards) != MaxGetAllLimit {
+		t.Errorf("expected get_all_namecards to cap at %d cards, got %#v", MaxGetAllLimit, getAllModel.toolResponse["cards"])
+	}
+	if total, ok := getAllModel.toolResponse["total"].(float64); !ok || int(total) != 61 {
+		t.Errorf("expected total=61, got %#v", getAllModel.toolResponse["total"])
+	}
+	if truncated, ok := getAllModel.toolResponse["truncated"].(bool); !ok || !truncated {
+		t.Errorf("expected truncated=true, got %#v", getAllModel.toolResponse["truncated"])
 	}
 }

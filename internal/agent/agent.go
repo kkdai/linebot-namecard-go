@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	adkagent "google.golang.org/adk/agent"
 	"google.golang.org/adk/agent/llmagent"
@@ -24,14 +26,33 @@ import (
 	"github.com/kkdai/linebot-namecard-go/internal/storage"
 )
 
-const AppName = "namecard_bot_app"
+const (
+	AppName            = "namecard_bot_app"
+	DefaultSearchLimit = 10
+	MaxSearchLimit     = 50
+	MaxGetAllLimit     = 50
+)
 
 // EmptyArgs represents an empty input struct for parameterless function tools.
 type EmptyArgs struct{}
 
+// SearchNamecardsArgs represents arguments for search_namecards.
+type SearchNamecardsArgs struct {
+	Query string `json:"query" jsonschema:"搜尋關鍵字（可為姓名、公司、職稱、Email、電話或備註）"`
+	Limit int    `json:"limit,omitempty" jsonschema:"最多回傳筆數，預設 10，上限 50"`
+}
+
+// SearchNamecardsResult wraps the filtered candidates and total match count returned by search_namecards.
+type SearchNamecardsResult struct {
+	Cards []models.Namecard `json:"cards"`
+	Total int               `json:"total"`
+}
+
 // GetAllNamecardsResult wraps the list of namecards returned by get_all_namecards.
 type GetAllNamecardsResult struct {
-	Cards []models.Namecard `json:"cards"`
+	Cards     []models.Namecard `json:"cards"`
+	Total     int               `json:"total"`
+	Truncated bool              `json:"truncated,omitempty"`
 }
 
 // CardIDArgs represents arguments requiring a card_id.
@@ -191,10 +212,27 @@ func (s *ADKService) consumeFoundCards(userID string) []string {
 }
 
 func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
+	tSearch, err := functiontool.New(
+		functiontool.Config{
+			Name:        "search_namecards",
+			Description: "以關鍵字在伺服器端搜尋使用者的名片（比對姓名、公司、職稱、Email、電話、備註），回傳最多 limit（預設 10）筆候選名片與符合總筆數。一般查詢請優先使用此工具。",
+		},
+		func(tctx adkagent.ToolContext, args SearchNamecardsArgs) (SearchNamecardsResult, error) {
+			cards, total := SearchNamecards(tctx, s.repo, tctx.UserID(), args.Query, args.Limit)
+			return SearchNamecardsResult{
+				Cards: cards,
+				Total: total,
+			}, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	tGetAll, err := functiontool.New(
 		functiontool.Config{
 			Name:        "get_all_namecards",
-			Description: "取得當前使用者在資料庫中所有的名片資料列表。每張名片資料都包含唯一的 card_id 欄位。",
+			Description: "取得當前使用者在資料庫中的名片資料列表（最多回傳 50 筆與總筆數）。僅在使用者明確要求查看全部名片、列出清單或統計時使用；一般查詢請改用 search_namecards。",
 		},
 		func(tctx adkagent.ToolContext, _ EmptyArgs) (GetAllNamecardsResult, error) {
 			uid := tctx.UserID()
@@ -205,7 +243,18 @@ func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
 				c.CardID = cid
 				list = append(list, c)
 			}
-			return GetAllNamecardsResult{Cards: list}, nil
+			sortCardsNewestFirst(list)
+			total := len(list)
+			truncated := false
+			if len(list) > MaxGetAllLimit {
+				list = list[:MaxGetAllLimit]
+				truncated = true
+			}
+			return GetAllNamecardsResult{
+				Cards:     list,
+				Total:     total,
+				Truncated: truncated,
+			}, nil
 		},
 	)
 	if err != nil {
@@ -283,7 +332,7 @@ func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
 		return nil, err
 	}
 
-	return []tool.Tool{tGetAll, tGetByID, tDisplay, tUpdateMemo, tUpdateField}, nil
+	return []tool.Tool{tSearch, tGetAll, tGetByID, tDisplay, tUpdateMemo, tUpdateField}, nil
 }
 
 // RunQuery executes a conversational turn with the shared ADK Runner and persists the session to Firestore.
@@ -324,6 +373,98 @@ func (s *ADKService) RunQuery(ctx context.Context, userID, msg string) (*SmartQu
 		ReplyText:    reply,
 		FoundCardIDs: s.consumeFoundCards(userID),
 	}, nil
+}
+
+// SearchNamecards filters a user's namecards on the server side by normalized substring matching
+// across name, company, title, email, phone, and memo. It returns at most limit cards (default 10,
+// capped at MaxSearchLimit) along with the total number of matching cards.
+func SearchNamecards(ctx context.Context, repo storage.CardRepository, userID, query string, limit int) ([]models.Namecard, int) {
+	if limit <= 0 {
+		limit = DefaultSearchLimit
+	} else if limit > MaxSearchLimit {
+		limit = MaxSearchLimit
+	}
+
+	qText := models.NormalizeText(query)
+	if qText == "" {
+		return []models.Namecard{}, 0
+	}
+
+	var qPhoneDigits string
+	if isPhoneLikeQuery(query) {
+		qNum, qExt := models.NormalizePhone(query)
+		qPhoneDigits = qNum + qExt
+	}
+
+	allCards := repo.GetAllCards(ctx, userID)
+	if len(allCards) == 0 {
+		return []models.Namecard{}, 0
+	}
+
+	matches := make([]models.Namecard, 0)
+	for cid, card := range allCards {
+		if cardMatchesQuery(card, qText, qPhoneDigits) {
+			c := card
+			c.CardID = cid
+			matches = append(matches, c)
+		}
+	}
+
+	sortCardsNewestFirst(matches)
+	total := len(matches)
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	return matches, total
+}
+
+func isPhoneLikeQuery(q string) bool {
+	hasDigit := false
+	for _, r := range q {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= '０' && r <= '９':
+			hasDigit = true
+		case unicode.IsSpace(r) || r == '+' || r == '#' || r == '-' || r == '(' || r == ')' || r == ',' || r == '，' || r == '－' || r == '（' || r == '）' || r == '＋' || r == '＃':
+			continue
+		default:
+			return false
+		}
+	}
+	return hasDigit
+}
+
+func cardMatchesQuery(card models.Namecard, qText, qPhoneDigits string) bool {
+	fields := []string{
+		models.NormalizeText(card.Name),
+		models.NormalizeText(card.Company),
+		models.NormalizeText(card.Title),
+		models.NormalizeEmail(card.Email),
+		models.NormalizeText(card.Phone),
+		models.NormalizeText(card.Memo),
+	}
+	for _, f := range fields {
+		if f != "" && strings.Contains(f, qText) {
+			return true
+		}
+	}
+	if qPhoneDigits != "" {
+		pNum, pExt := models.NormalizePhone(card.Phone)
+		if fullPhone := pNum + pExt; fullPhone != "" && strings.Contains(fullPhone, qPhoneDigits) {
+			return true
+		}
+	}
+	return false
+}
+
+func sortCardsNewestFirst(cards []models.Namecard) {
+	sort.Slice(cards, func(i, j int) bool {
+		if cards[i].CreatedAt != cards[j].CreatedAt {
+			return cards[i].CreatedAt > cards[j].CreatedAt
+		}
+		return cards[i].CardID < cards[j].CardID
+	})
 }
 
 // FallbackKeywordSearch performs local substring matching over name and company when ADK / Vertex AI is unavailable.

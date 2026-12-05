@@ -206,3 +206,98 @@ func TestStoreRepository_RemoveRedundantData_Normalized(t *testing.T) {
 		t.Errorf("expected 8 cards after RemoveRedundantData, got %d", got)
 	}
 }
+
+func TestStoreRepository_CacheTTLAndInvalidation(t *testing.T) {
+	ctx := context.Background()
+	repo := NewStoreRepository(nil, nil, nil, "test-bucket")
+
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	repo.nowFunc = func() time.Time { return now }
+
+	remoteData := map[string]map[string]models.Namecard{
+		"user-1": {
+			"c1": {CardID: "c1", Name: "王大明", Company: "Google", Email: "daming@google.com"},
+		},
+		"user-2": {
+			"c2": {CardID: "c2", Name: "陳小美", Company: "Meta", Email: "amy@meta.com"},
+		},
+	}
+	loadCounts := map[string]int{}
+	repo.remoteLoader = func(_ context.Context, userID string) (map[string]models.Namecard, bool) {
+		loadCounts[userID]++
+		return cloneCardMap(remoteData[userID]), true
+	}
+
+	// 1. First read loads from remote; subsequent GetAllCards and CheckIfCardExists within TTL hit cache
+	if got := len(repo.GetAllCards(ctx, "user-1")); got != 1 {
+		t.Fatalf("expected 1 card, got %d", got)
+	}
+	if loadCounts["user-1"] != 1 {
+		t.Fatalf("expected 1 remote load, got %d", loadCounts["user-1"])
+	}
+	_ = repo.GetAllCards(ctx, "user-1")
+	if existing := repo.CheckIfCardExists(ctx, models.Namecard{Email: "DAMING@google.com"}, "user-1"); existing != "c1" {
+		t.Errorf("expected CheckIfCardExists to hit cached card c1, got %q", existing)
+	}
+	if loadCounts["user-1"] != 1 {
+		t.Errorf("expected cache hit for GetAllCards and CheckIfCardExists, got %d remote loads", loadCounts["user-1"])
+	}
+
+	// Populate user-2 cache as well
+	_ = repo.GetAllCards(ctx, "user-2")
+	if loadCounts["user-2"] != 1 {
+		t.Fatalf("expected 1 remote load for user-2, got %d", loadCounts["user-2"])
+	}
+
+	// 2. Advancing time past TTL expires cache
+	now = now.Add(DefaultCacheTTL + time.Second)
+	_ = repo.CheckIfCardExists(ctx, models.Namecard{Email: "daming@google.com"}, "user-1")
+	if loadCounts["user-1"] != 2 {
+		t.Errorf("expected cache miss after TTL expiry, got %d remote loads", loadCounts["user-1"])
+	}
+
+	// Refresh user-2 cache at new timestamp
+	_ = repo.GetAllCards(ctx, "user-2")
+	if loadCounts["user-2"] != 2 {
+		t.Fatalf("expected 2 remote loads for user-2, got %d", loadCounts["user-2"])
+	}
+
+	// 3. AddNamecard invalidates user-1 cache only (not user-2)
+	repo.AddNamecard(ctx, models.Namecard{CardID: "c3", Name: "新聯絡人", Email: "new@example.com"}, "user-1")
+	_ = repo.GetAllCards(ctx, "user-1")
+	if loadCounts["user-1"] != 3 {
+		t.Errorf("expected cache invalidation after AddNamecard, got %d remote loads", loadCounts["user-1"])
+	}
+	_ = repo.GetAllCards(ctx, "user-2")
+	if loadCounts["user-2"] != 2 {
+		t.Errorf("expected user-2 cache to remain valid, got %d remote loads", loadCounts["user-2"])
+	}
+
+	// 4. UpdateNamecard invalidates cache
+	repo.UpdateNamecard(ctx, "user-1", "c1", models.Namecard{Name: "王大明更新", Company: "Google", Email: "daming@google.com"})
+	_ = repo.GetAllCards(ctx, "user-1")
+	if loadCounts["user-1"] != 4 {
+		t.Errorf("expected cache invalidation after UpdateNamecard, got %d remote loads", loadCounts["user-1"])
+	}
+
+	// 5. UpdateNamecardField invalidates cache
+	repo.UpdateNamecardField(ctx, "user-1", "c1", "title", "Staff Engineer")
+	_ = repo.GetAllCards(ctx, "user-1")
+	if loadCounts["user-1"] != 5 {
+		t.Errorf("expected cache invalidation after UpdateNamecardField, got %d remote loads", loadCounts["user-1"])
+	}
+
+	// 6. UpdateNamecardMemo invalidates cache
+	repo.UpdateNamecardMemo(ctx, "c1", "user-1", "updated memo")
+	_ = repo.GetAllCards(ctx, "user-1")
+	if loadCounts["user-1"] != 6 {
+		t.Errorf("expected cache invalidation after UpdateNamecardMemo, got %d remote loads", loadCounts["user-1"])
+	}
+
+	// 7. RemoveRedundantData invalidates cache
+	repo.RemoveRedundantData(ctx, "user-1")
+	_ = repo.GetAllCards(ctx, "user-1")
+	if loadCounts["user-1"] != 7 {
+		t.Errorf("expected cache invalidation after RemoveRedundantData, got %d remote loads", loadCounts["user-1"])
+	}
+}
