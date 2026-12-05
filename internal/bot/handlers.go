@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ type ReplyMessage struct {
 type LineMessenger interface {
 	ReplyMessages(ctx context.Context, replyToken string, msgs []ReplyMessage) error
 	GetMessageContent(ctx context.Context, messageID string) ([]byte, error)
+	ShowLoadingAnimation(ctx context.Context, chatID string, loadingSeconds int) error
 }
 
 // SDKLineMessenger implements LineMessenger using the official LINE Bot SDK v8.
@@ -101,6 +103,20 @@ func (m *SDKLineMessenger) GetMessageContent(_ context.Context, messageID string
 	}
 	defer resp.Body.Close()
 	return io.ReadAll(resp.Body)
+}
+
+func (m *SDKLineMessenger) ShowLoadingAnimation(_ context.Context, chatID string, loadingSeconds int) error {
+	if chatID == "" {
+		return nil
+	}
+	if loadingSeconds <= 0 {
+		loadingSeconds = config.LoadingAnimationSeconds
+	}
+	_, err := m.MessagingApi.ShowLoadingAnimation(&messaging_api.ShowLoadingAnimationRequest{
+		ChatId:         chatID,
+		LoadingSeconds: int32(loadingSeconds),
+	})
+	return err
 }
 
 // ImageSet mirrors LINE webhook ImageSet metadata for multi-image messages.
@@ -860,6 +876,12 @@ func (h *BotHandler) HandleImageEvent(ctx context.Context, replyToken, userID, m
 
 // HandleImageEventWithSet processes single, backside-enrichment, and LINE imageSet business card images.
 func (h *BotHandler) HandleImageEventWithSet(ctx context.Context, replyToken, userID, messageID string, imageSet *ImageSet) error {
+	if userID != "" {
+		if err := h.Line.ShowLoadingAnimation(ctx, userID, config.LoadingAnimationSeconds); err != nil {
+			log.Printf("bot.HandleImageEventWithSet: ShowLoadingAnimation failed (userID=%s): %v", userID, err)
+		}
+	}
+
 	imageContent, err := h.Line.GetMessageContent(ctx, messageID)
 	if err != nil {
 		return err

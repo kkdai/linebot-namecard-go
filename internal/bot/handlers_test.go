@@ -21,12 +21,16 @@ import (
 )
 
 type fakeLineMessenger struct {
-	mu           sync.Mutex
-	imageBytes   []byte
-	imageByMsgID map[string][]byte
-	lastToken    string
-	lastMsgs     []ReplyMessage
-	replyCount   int
+	mu                 sync.Mutex
+	imageBytes         []byte
+	imageByMsgID       map[string][]byte
+	lastToken          string
+	lastMsgs           []ReplyMessage
+	replyCount         int
+	loadingCalls       int
+	lastLoadingChatID  string
+	lastLoadingSeconds int
+	loadingErr         error
 }
 
 func (f *fakeLineMessenger) ReplyMessages(_ context.Context, replyToken string, msgs []ReplyMessage) error {
@@ -47,6 +51,15 @@ func (f *fakeLineMessenger) GetMessageContent(_ context.Context, messageID strin
 		}
 	}
 	return f.imageBytes, nil
+}
+
+func (f *fakeLineMessenger) ShowLoadingAnimation(_ context.Context, chatID string, loadingSeconds int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loadingCalls++
+	f.lastLoadingChatID = chatID
+	f.lastLoadingSeconds = loadingSeconds
+	return f.loadingErr
 }
 
 type fakeVisionClient struct {
@@ -767,4 +780,58 @@ func TestHandleSmartQuery_DisambiguationListAndPendingUpdateConfirm(t *testing.T
 		t.Errorf("expected title to be updated to 'Director', got %+v", updated)
 	}
 }
+
+func TestHandleImageEvent_LoadingAnimation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("calls ShowLoadingAnimation with userID", func(t *testing.T) {
+		line := &fakeLineMessenger{imageBytes: makeJPEG(color.White)}
+		repo := storage.NewStoreRepository(nil, nil, nil, "")
+		stateStore := internalmem.NewUserStateStore(nil)
+		vision := &fakeVisionClient{
+			singleJSON: `{"name":"王小明","title":"工程師","company":"範例","address":"台北","phone":"N/A","email":"ming@example.com"}`,
+		}
+		h := NewBotHandler(line, repo, stateStore, vision, nil)
+
+		if err := h.HandleImageEvent(ctx, "tok-1", "user-loading", "msg-1"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if line.loadingCalls != 1 {
+			t.Fatalf("expected 1 ShowLoadingAnimation call, got %d", line.loadingCalls)
+		}
+		if line.lastLoadingChatID != "user-loading" {
+			t.Errorf("expected chatID=user-loading, got %q", line.lastLoadingChatID)
+		}
+		if line.lastLoadingSeconds != 20 {
+			t.Errorf("expected loadingSeconds=20, got %d", line.lastLoadingSeconds)
+		}
+		if line.replyCount != 1 {
+			t.Errorf("expected 1 reply, got %d", line.replyCount)
+		}
+	})
+
+	t.Run("ignores ShowLoadingAnimation failure and completes OCR", func(t *testing.T) {
+		line := &fakeLineMessenger{
+			imageBytes: makeJPEG(color.White),
+			loadingErr: fmt.Errorf("line loading API 500"),
+		}
+		repo := storage.NewStoreRepository(nil, nil, nil, "")
+		stateStore := internalmem.NewUserStateStore(nil)
+		vision := &fakeVisionClient{
+			singleJSON: `{"name":"林小美","title":"PM","company":"範例","address":"台北","phone":"N/A","email":"mei@example.com"}`,
+		}
+		h := NewBotHandler(line, repo, stateStore, vision, nil)
+
+		if err := h.HandleImageEvent(ctx, "tok-2", "user-loading-err", "msg-2"); err != nil {
+			t.Fatalf("expected loading failure to be ignored, got error: %v", err)
+		}
+		if line.loadingCalls != 1 {
+			t.Fatalf("expected 1 ShowLoadingAnimation call, got %d", line.loadingCalls)
+		}
+		if len(repo.GetAllCards(ctx, "user-loading-err")) != 1 {
+			t.Fatalf("expected card to be saved despite loading error")
+		}
+	})
+}
+
 
