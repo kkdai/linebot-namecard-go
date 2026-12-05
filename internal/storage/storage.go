@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -320,13 +321,13 @@ func (r *StoreRepository) UpdateNamecardField(ctx context.Context, userID, cardI
 }
 
 func (r *StoreRepository) CheckIfCardExists(ctx context.Context, card models.Namecard, userID string) string {
-	email := strings.TrimSpace(card.Email)
-	if email == "" || strings.EqualFold(email, "N/A") {
+	all := r.GetAllCards(ctx, userID)
+	if len(all) == 0 {
 		return ""
 	}
-	all := r.GetAllCards(ctx, userID)
-	for cid, existing := range all {
-		if existing.Email == email {
+	cids := sortedCardIDs(all)
+	for _, cid := range cids {
+		if models.IsDuplicateCard(all[cid], card) {
 			return cid
 		}
 	}
@@ -335,14 +336,23 @@ func (r *StoreRepository) CheckIfCardExists(ctx context.Context, card models.Nam
 
 func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string) {
 	all := r.GetAllCards(ctx, userID)
-	emailMap := make(map[string]string)
+	if len(all) <= 1 {
+		return
+	}
 
-	for cid, card := range all {
-		email := strings.TrimSpace(card.Email)
-		if email == "" {
-			continue
+	cids := sortedCardIDs(all)
+	kept := make([]models.Namecard, 0, len(cids))
+
+	for _, cid := range cids {
+		card := all[cid]
+		isDup := false
+		for _, k := range kept {
+			if models.IsDuplicateCard(k, card) {
+				isDup = true
+				break
+			}
 		}
-		if _, exists := emailMap[email]; exists {
+		if isDup {
 			// Delete duplicate
 			if r.rtdbCli != nil {
 				ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s/%s", config.NamecardPath, userID, cid))
@@ -362,9 +372,24 @@ func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string
 			}
 			r.mu.Unlock()
 		} else {
-			emailMap[email] = cid
+			kept = append(kept, card)
 		}
 	}
+}
+
+func sortedCardIDs(cards map[string]models.Namecard) []string {
+	cids := make([]string, 0, len(cards))
+	for cid := range cards {
+		cids = append(cids, cid)
+	}
+	sort.Slice(cids, func(i, j int) bool {
+		ci, cj := cards[cids[i]], cards[cids[j]]
+		if ci.CreatedAt != cj.CreatedAt {
+			return ci.CreatedAt < cj.CreatedAt
+		}
+		return cids[i] < cids[j]
+	})
+	return cids
 }
 
 func (r *StoreRepository) GetNamecardStatistics(ctx context.Context, userID string) models.Statistics {
