@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 )
 
 const (
@@ -13,6 +14,9 @@ const (
 	FirestoreADKMemoryCollection  = "adk_memories"
 	PendingBacksideTimeoutSeconds = 300
 	ImageSetPairTimeoutSeconds    = 5
+	StateSweepIntervalSeconds     = 300
+	WebhookAsyncTimeoutSeconds    = 60
+	LoadingAnimationSeconds       = 20
 	GeminiModelName               = "gemini-3-flash-preview"
 )
 
@@ -66,6 +70,7 @@ type Config struct {
 	FirestoreDatabaseID    string
 	CredentialsJSON        string
 	Port                   string
+	WebhookAsync           bool
 }
 
 // Load reads environment variables and validates required settings.
@@ -86,6 +91,8 @@ func Load() (*Config, error) {
 		dbID = "(default)"
 	}
 
+	webhookAsync, _ := strconv.ParseBool(os.Getenv("WEBHOOK_ASYNC"))
+
 	cfg := &Config{
 		ChannelSecret:         os.Getenv("ChannelSecret"),
 		ChannelAccessToken:    os.Getenv("ChannelAccessToken"),
@@ -96,6 +103,7 @@ func Load() (*Config, error) {
 		FirestoreDatabaseID:   dbID,
 		CredentialsJSON:       os.Getenv("GOOGLE_APPLICATION_CREDENTIALS_JSON"),
 		Port:                  port,
+		WebhookAsync:          webhookAsync,
 	}
 
 	if cfg.ChannelSecret == "" {

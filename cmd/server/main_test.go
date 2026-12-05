@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,10 +23,11 @@ import (
 )
 
 type stubLineMessenger struct {
-	mu         sync.Mutex
-	imgBytes   []byte
-	replyCount int
-	lastMsgs   []bot.ReplyMessage
+	mu           sync.Mutex
+	imgBytes     []byte
+	replyCount   int
+	lastMsgs     []bot.ReplyMessage
+	loadingCalls int
 }
 
 func (s *stubLineMessenger) ReplyMessages(_ context.Context, _ string, msgs []bot.ReplyMessage) error {
@@ -40,13 +42,28 @@ func (s *stubLineMessenger) GetMessageContent(_ context.Context, _ string) ([]by
 	return s.imgBytes, nil
 }
 
-type stubVisionClient struct {
-	mu        sync.Mutex
-	mergeCall int
-	mergeJSON string
+func (s *stubLineMessenger) ShowLoadingAnimation(_ context.Context, _ string, _ int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadingCalls++
+	return nil
 }
 
-func (v *stubVisionClient) GenerateJSONFromImage(_ context.Context, _ []byte, _ string) (string, error) {
+type stubVisionClient struct {
+	mu          sync.Mutex
+	singleCall  int
+	mergeCall   int
+	mergeJSON   string
+	singleHook  func(ctx context.Context)
+}
+
+func (v *stubVisionClient) GenerateJSONFromImage(ctx context.Context, _ []byte, _ string) (string, error) {
+	if v.singleHook != nil {
+		v.singleHook(ctx)
+	}
+	v.mu.Lock()
+	v.singleCall++
+	v.mu.Unlock()
 	return `{"name":"單張","title":"工程師","company":"測試","address":"台北","phone":"N/A","email":"single@example.com"}`, nil
 }
 
@@ -173,4 +190,294 @@ func TestServerMux_WebhookRoutes(t *testing.T) {
 			t.Fatalf("expected 2 replies (1 postback + 1 paired imageSet), got %d", line.replyCount)
 		}
 	})
+}
+
+func TestWebhookServer_SyncAndAsyncModes(t *testing.T) {
+	const secret = "test-channel-secret"
+
+	t.Run("sync mode (WEBHOOK_ASYNC=false) blocks until event completes", func(t *testing.T) {
+		line := &stubLineMessenger{imgBytes: makeTestJPEG()}
+		repo := storage.NewStoreRepository(nil, nil, nil, "")
+		stateStore := internalmem.NewUserStateStore(nil)
+		vision := &stubVisionClient{
+			singleHook: func(_ context.Context) {
+				time.Sleep(30 * time.Millisecond)
+			},
+		}
+		handler := bot.NewBotHandler(line, repo, stateStore, vision, nil)
+		ws := newWebhookServer(secret, handler, webhookOptions{Async: false})
+
+		body := []byte(`{
+			"events": [{
+				"type": "message",
+				"replyToken": "tok-sync",
+				"source": {"type": "user", "userId": "user-sync"},
+				"message": {"type": "image", "id": "m-sync"}
+			}]
+		}`)
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("X-Line-Signature", signWebhookBody(secret, body))
+		rec := httptest.NewRecorder()
+		ws.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if len(repo.GetAllCards(context.Background(), "user-sync")) != 1 {
+			t.Fatalf("expected card already saved when sync handler returns")
+		}
+		if line.loadingCalls != 1 {
+			t.Fatalf("expected 1 loading animation call, got %d", line.loadingCalls)
+		}
+	})
+
+	t.Run("async mode (WEBHOOK_ASYNC=true) returns 200 immediately and completes in background with detached context", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var bgCtxErr error
+
+		line := &stubLineMessenger{imgBytes: makeTestJPEG()}
+		repo := storage.NewStoreRepository(nil, nil, nil, "")
+		stateStore := internalmem.NewUserStateStore(nil)
+		vision := &stubVisionClient{
+			singleHook: func(ctx context.Context) {
+				close(started)
+				<-release
+				bgCtxErr = ctx.Err()
+			},
+		}
+		handler := bot.NewBotHandler(line, repo, stateStore, vision, nil)
+		ws := newWebhookServer(secret, handler, webhookOptions{
+			Async:        true,
+			AsyncTimeout: 5 * time.Second,
+		})
+
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		body := []byte(`{
+			"events": [{
+				"type": "message",
+				"replyToken": "tok-async",
+				"source": {"type": "user", "userId": "user-async"},
+				"message": {"type": "image", "id": "m-async"}
+			}]
+		}`)
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)).WithContext(reqCtx)
+		req.Header.Set("X-Line-Signature", signWebhookBody(secret, body))
+		rec := httptest.NewRecorder()
+
+		ws.Handler().ServeHTTP(rec, req)
+		// Immediately cancel the HTTP request context as net/http does after writing the response.
+		reqCancel()
+
+		if rec.Code != http.StatusOK || rec.Body.String() != "OK" {
+			t.Fatalf("expected 200 OK immediately, got %d %q", rec.Code, rec.Body.String())
+		}
+
+		// Wait for background worker to start, then release it.
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("background worker did not start")
+		}
+		close(release)
+
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer waitCancel()
+		if err := ws.WaitBackground(waitCtx); err != nil {
+			t.Fatalf("WaitBackground failed: %v", err)
+		}
+		if bgCtxErr != nil {
+			t.Fatalf("expected background context to stay active after request cancel, got %v", bgCtxErr)
+		}
+		if len(repo.GetAllCards(context.Background(), "user-async")) != 1 {
+			t.Fatalf("expected 1 saved card after async completion")
+		}
+		line.mu.Lock()
+		gotReplies := line.replyCount
+		gotLoading := line.loadingCalls
+		line.mu.Unlock()
+		if gotReplies != 1 || gotLoading != 1 {
+			t.Fatalf("expected 1 reply and 1 loading call, got replies=%d loading=%d", gotReplies, gotLoading)
+		}
+	})
+
+	t.Run("async mode pairs imageSet in same callback and separate callbacks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			separate bool
+		}{
+			{name: "same callback", separate: false},
+			{name: "separate callbacks", separate: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				line := &stubLineMessenger{imgBytes: makeTestJPEG()}
+				repo := storage.NewStoreRepository(nil, nil, nil, "")
+				stateStore := internalmem.NewUserStateStore(nil)
+				vision := &stubVisionClient{
+					mergeJSON: `[{"name":"王大明 David Wang","title":"工程師","company":"測試公司","address":"台北市","phone":"#886-02-1234-5678","email":"david@example.com"}]`,
+				}
+				handler := bot.NewBotHandler(line, repo, stateStore, vision, nil)
+				handler.ImageSetPairTimeout = 2 * time.Second
+				ws := newWebhookServer(secret, handler, webhookOptions{
+					Async:        true,
+					AsyncTimeout: 5 * time.Second,
+				})
+
+				send := func(body []byte) {
+					req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+					req.Header.Set("X-Line-Signature", signWebhookBody(secret, body))
+					rec := httptest.NewRecorder()
+					ws.Handler().ServeHTTP(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("expected 200, got %d", rec.Code)
+					}
+				}
+
+				if !tc.separate {
+					send([]byte(`{
+						"events": [
+							{
+								"type": "message",
+								"replyToken": "tok-1",
+								"source": {"type": "user", "userId": "user-set"},
+								"message": {"type": "image", "id": "m1", "imageSet": {"id": "set-1", "index": 1, "total": 2}}
+							},
+							{
+								"type": "message",
+								"replyToken": "tok-2",
+								"source": {"type": "user", "userId": "user-set"},
+								"message": {"type": "image", "id": "m2", "imageSet": {"id": "set-1", "index": 2, "total": 2}}
+							}
+						]
+					}`))
+				} else {
+					send([]byte(`{
+						"events": [{
+							"type": "message",
+							"replyToken": "tok-1",
+							"source": {"type": "user", "userId": "user-set"},
+							"message": {"type": "image", "id": "m1", "imageSet": {"id": "set-2", "index": 1, "total": 2}}
+						}]
+					}`))
+					send([]byte(`{
+						"events": [{
+							"type": "message",
+							"replyToken": "tok-2",
+							"source": {"type": "user", "userId": "user-set"},
+							"message": {"type": "image", "id": "m2", "imageSet": {"id": "set-2", "index": 2, "total": 2}}
+						}]
+					}`))
+				}
+
+				waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer waitCancel()
+				if err := ws.WaitBackground(waitCtx); err != nil {
+					t.Fatalf("WaitBackground failed: %v", err)
+				}
+
+				vision.mu.Lock()
+				mergeCalls := vision.mergeCall
+				vision.mu.Unlock()
+				if mergeCalls != 1 {
+					t.Fatalf("expected 1 merged two-image Vision call, got %d", mergeCalls)
+				}
+				if len(repo.GetAllCards(context.Background(), "user-set")) != 1 {
+					t.Fatalf("expected 1 saved card, got %d", len(repo.GetAllCards(context.Background(), "user-set")))
+				}
+			})
+		}
+	})
+}
+
+func TestWebhookServer_SweeperOffHotPathAndStopsOnShutdown(t *testing.T) {
+	const secret = "test-channel-secret"
+
+	var sweepCount atomic.Int32
+	line := &stubLineMessenger{imgBytes: makeTestJPEG()}
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	stateStore := internalmem.NewUserStateStore(nil)
+	handler := bot.NewBotHandler(line, repo, stateStore, &stubVisionClient{}, nil)
+
+	ws := newWebhookServer(secret, handler, webhookOptions{
+		SweepInterval: 25 * time.Millisecond,
+		SweepFunc: func(_ context.Context) {
+			sweepCount.Add(1)
+		},
+	})
+
+	// Sending multiple webhook requests should NOT trigger sweep on the hot path.
+	body := []byte(`{"events":[]}`)
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("X-Line-Signature", signWebhookBody(secret, body))
+		rec := httptest.NewRecorder()
+		ws.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+	}
+	if got := sweepCount.Load(); got != 0 {
+		t.Fatalf("expected 0 sweeps on webhook hot path, got %d", got)
+	}
+
+	// Start background sweeper and verify it ticks periodically, then stops cleanly.
+	ws.StartSweeper(context.Background())
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for sweepCount.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := sweepCount.Load(); got < 2 {
+		t.Fatalf("expected background sweeper to tick at least twice, got %d", got)
+	}
+
+	ws.StopSweeper()
+	afterStop := sweepCount.Load()
+	time.Sleep(60 * time.Millisecond)
+	if got := sweepCount.Load(); got != afterStop {
+		t.Fatalf("expected sweeper to stop after StopSweeper, count grew from %d to %d", afterStop, got)
+	}
+}
+
+func TestWebhookServer_WaitBackgroundTimeout(t *testing.T) {
+	const secret = "test-channel-secret"
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+
+	line := &stubLineMessenger{imgBytes: makeTestJPEG()}
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	stateStore := internalmem.NewUserStateStore(nil)
+	vision := &stubVisionClient{
+		singleHook: func(_ context.Context) {
+			close(started)
+			<-release
+		},
+	}
+	handler := bot.NewBotHandler(line, repo, stateStore, vision, nil)
+	ws := newWebhookServer(secret, handler, webhookOptions{
+		Async:        true,
+		AsyncTimeout: 5 * time.Second,
+	})
+
+	body := []byte(`{
+		"events": [{
+			"type": "message",
+			"replyToken": "tok-timeout",
+			"source": {"type": "user", "userId": "user-timeout"},
+			"message": {"type": "image", "id": "m-timeout"}
+		}]
+	}`)
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+	req.Header.Set("X-Line-Signature", signWebhookBody(secret, body))
+	rec := httptest.NewRecorder()
+	ws.Handler().ServeHTTP(rec, req)
+
+	<-started
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := ws.WaitBackground(shortCtx); err == nil {
+		t.Fatal("expected WaitBackground to time out while worker is still blocked")
+	}
 }

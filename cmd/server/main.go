@@ -41,7 +41,161 @@ func extractUserID(src webhook.SourceInterface) string {
 	}
 }
 
-func newServerMux(channelSecret string, handler *bot.BotHandler) http.Handler {
+type webhookOptions struct {
+	Async         bool
+	AsyncTimeout  time.Duration
+	SweepInterval time.Duration
+	SweepFunc     func(context.Context)
+}
+
+type webhookServer struct {
+	channelSecret string
+	handler       *bot.BotHandler
+	async         bool
+	asyncTimeout  time.Duration
+	sweepInterval time.Duration
+	sweepFunc     func(context.Context)
+
+	bgWG sync.WaitGroup
+
+	sweepMu     sync.Mutex
+	sweepCancel context.CancelFunc
+	sweepDone   chan struct{}
+}
+
+func newWebhookServer(channelSecret string, handler *bot.BotHandler, opts webhookOptions) *webhookServer {
+	asyncTimeout := opts.AsyncTimeout
+	if asyncTimeout <= 0 {
+		asyncTimeout = time.Duration(config.WebhookAsyncTimeoutSeconds) * time.Second
+	}
+	sweepInterval := opts.SweepInterval
+	if sweepInterval <= 0 {
+		sweepInterval = time.Duration(config.StateSweepIntervalSeconds) * time.Second
+	}
+	sweepFn := opts.SweepFunc
+	if sweepFn == nil && handler != nil {
+		sweepFn = handler.SweepExpiredStates
+	}
+	return &webhookServer{
+		channelSecret: channelSecret,
+		handler:       handler,
+		async:         opts.Async,
+		asyncTimeout:  asyncTimeout,
+		sweepInterval: sweepInterval,
+		sweepFunc:     sweepFn,
+	}
+}
+
+// StartSweeper launches a background ticker that periodically sweeps expired user states
+// off the webhook hot path. Call StopSweeper (or cancel ctx) during shutdown.
+func (ws *webhookServer) StartSweeper(ctx context.Context) {
+	if ws.sweepFunc == nil || ws.sweepInterval <= 0 {
+		return
+	}
+	ws.sweepMu.Lock()
+	if ws.sweepCancel != nil {
+		ws.sweepMu.Unlock()
+		return
+	}
+	sweepCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	ws.sweepCancel = cancel
+	ws.sweepDone = done
+	ws.sweepMu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(ws.sweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sweepCtx.Done():
+				return
+			case <-ticker.C:
+				ws.sweepFunc(sweepCtx)
+			}
+		}
+	}()
+}
+
+// StopSweeper stops the background state sweeper ticker and waits for it to exit.
+func (ws *webhookServer) StopSweeper() {
+	ws.sweepMu.Lock()
+	cancel := ws.sweepCancel
+	done := ws.sweepDone
+	ws.sweepCancel = nil
+	ws.sweepDone = nil
+	ws.sweepMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// WaitBackground waits for all in-flight async webhook workers to finish, bounded by ctx.
+func (ws *webhookServer) WaitBackground(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ws.bgWG.Wait()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func dispatchEvents(ctx context.Context, handler *bot.BotHandler, events []webhook.EventInterface) {
+	var wg sync.WaitGroup
+	for _, ev := range events {
+		switch e := ev.(type) {
+		case webhook.MessageEvent:
+			userID := extractUserID(e.Source)
+			switch m := e.Message.(type) {
+			case webhook.TextMessageContent:
+				if err := handler.HandleTextEvent(ctx, e.ReplyToken, userID, m.Text); err != nil {
+					log.Printf("Error handling text event: %v", err)
+				}
+			case webhook.ImageMessageContent:
+				if m.ImageSet != nil {
+					replyToken := e.ReplyToken
+					msgID := m.Id
+					imgSet := &bot.ImageSet{
+						ID:    m.ImageSet.Id,
+						Index: int(m.ImageSet.Index),
+						Total: int(m.ImageSet.Total),
+					}
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						if err := handler.HandleImageEventWithSet(ctx, replyToken, userID, msgID, imgSet); err != nil {
+							log.Printf("Error handling image event: %v", err)
+						}
+					}()
+				} else {
+					if err := handler.HandleImageEvent(ctx, e.ReplyToken, userID, m.Id); err != nil {
+						log.Printf("Error handling image event: %v", err)
+					}
+				}
+			}
+		case webhook.PostbackEvent:
+			userID := extractUserID(e.Source)
+			if e.Postback != nil {
+				if err := handler.HandlePostbackEvent(ctx, e.ReplyToken, userID, e.Postback.Data); err != nil {
+					log.Printf("Error handling postback event: %v", err)
+				}
+			}
+		}
+	}
+	wg.Wait()
+}
+
+func (ws *webhookServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -50,7 +204,7 @@ func newServerMux(channelSecret string, handler *bot.BotHandler) http.Handler {
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 
 		case http.MethodPost:
-			cb, err := webhook.ParseRequest(channelSecret, r)
+			cb, err := webhook.ParseRequest(ws.channelSecret, r)
 			if err != nil {
 				if errors.Is(err, webhook.ErrInvalidSignature) {
 					http.Error(w, "Invalid signature", http.StatusBadRequest)
@@ -60,50 +214,19 @@ func newServerMux(channelSecret string, handler *bot.BotHandler) http.Handler {
 				return
 			}
 
-			handler.SweepExpiredStates(r.Context())
-
-			var wg sync.WaitGroup
-			for _, ev := range cb.Events {
-				switch e := ev.(type) {
-				case webhook.MessageEvent:
-					userID := extractUserID(e.Source)
-					switch m := e.Message.(type) {
-					case webhook.TextMessageContent:
-						if err := handler.HandleTextEvent(r.Context(), e.ReplyToken, userID, m.Text); err != nil {
-							log.Printf("Error handling text event: %v", err)
-						}
-					case webhook.ImageMessageContent:
-						if m.ImageSet != nil {
-							replyToken := e.ReplyToken
-							msgID := m.Id
-							imgSet := &bot.ImageSet{
-								ID:    m.ImageSet.Id,
-								Index: int(m.ImageSet.Index),
-								Total: int(m.ImageSet.Total),
-							}
-							wg.Add(1)
-							go func() {
-								defer wg.Done()
-								if err := handler.HandleImageEventWithSet(r.Context(), replyToken, userID, msgID, imgSet); err != nil {
-									log.Printf("Error handling image event: %v", err)
-								}
-							}()
-						} else {
-							if err := handler.HandleImageEvent(r.Context(), e.ReplyToken, userID, m.Id); err != nil {
-								log.Printf("Error handling image event: %v", err)
-							}
-						}
-					}
-				case webhook.PostbackEvent:
-					userID := extractUserID(e.Source)
-					if e.Postback != nil {
-						if err := handler.HandlePostbackEvent(r.Context(), e.ReplyToken, userID, e.Postback.Data); err != nil {
-							log.Printf("Error handling postback event: %v", err)
-						}
-					}
-				}
+			if ws.async {
+				events := cb.Events
+				ws.bgWG.Add(1)
+				go func() {
+					defer ws.bgWG.Done()
+					bgCtx, cancel := context.WithTimeout(context.Background(), ws.asyncTimeout)
+					defer cancel()
+					dispatchEvents(bgCtx, ws.handler, events)
+				}()
+			} else {
+				dispatchEvents(r.Context(), ws.handler, cb.Events)
 			}
-			wg.Wait()
+
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("OK"))
 
@@ -112,6 +235,10 @@ func newServerMux(channelSecret string, handler *bot.BotHandler) http.Handler {
 		}
 	})
 	return mux
+}
+
+func newServerMux(channelSecret string, handler *bot.BotHandler) http.Handler {
+	return newWebhookServer(channelSecret, handler, webhookOptions{}).Handler()
 }
 
 func main() {
@@ -171,15 +298,22 @@ func main() {
 	}
 	handler := bot.NewBotHandler(lineMessenger, repo, stateStore, visionCli, adkSvc)
 
-	// 7. Setup HTTP Routes (matching FastAPI GET / and POST /)
+	// 7. Setup HTTP Routes (matching FastAPI GET / and POST /) & background state sweeper
+	ws := newWebhookServer(cfg.ChannelSecret, handler, webhookOptions{
+		Async:         cfg.WebhookAsync,
+		AsyncTimeout:  time.Duration(config.WebhookAsyncTimeoutSeconds) * time.Second,
+		SweepInterval: time.Duration(config.StateSweepIntervalSeconds) * time.Second,
+	})
+	ws.StartSweeper(ctx)
+
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           newServerMux(cfg.ChannelSecret, handler),
+		Handler:           ws.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		log.Printf("Starting LINE Bot Namecard Go + ADK server on port %s...", cfg.Port)
+		log.Printf("Starting LINE Bot Namecard Go + ADK server on port %s (WEBHOOK_ASYNC=%t)...", cfg.Port, cfg.WebhookAsync)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("Server error: %v", err)
 		}
@@ -192,5 +326,13 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)
+
+	ws.StopSweeper()
+
+	bgShutdownCtx, bgShutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer bgShutdownCancel()
+	if err := ws.WaitBackground(bgShutdownCtx); err != nil {
+		log.Printf("Warning: background webhook workers did not finish before shutdown timeout: %v", err)
+	}
 	log.Println("Server gracefully stopped.")
 }

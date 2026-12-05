@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_ocr_eval:
+        description: "Run OCR regression eval against real Gemini (requires GCP credentials)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Build, Test, Lint & Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      - name: Staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
+      - name: Local smoke test (no Docker)
+        run: MODE=go DOCKER_BUILD=0 ./scripts/local_test.sh
+
+  ocr-eval:
+    name: OCR Regression Eval (Manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_ocr_eval == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # GCP credentials are intentionally NOT configured by default.
+      # To enable this manual job, configure Workload Identity Federation
+      # (google-github-actions/auth) or set PROJECT_ID / GOOGLE_APPLICATION_CREDENTIALS.
+      # See eval/cards/README.md for setup details.
+      - name: Run OCR regression evaluation
+        run: go run ./cmd/ocr-eval -dir eval/cards
