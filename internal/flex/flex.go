@@ -296,6 +296,18 @@ func GetNamecardFlexMsg(cardData map[string]string, cardID string) FlexPayload {
 				},
 				{
 					"type":   "button",
+					"style":  "secondary",
+					"height": "sm",
+					"action": map[string]any{
+						"type":        "postback",
+						"label":       "📸 補拍背面",
+						"data":        fmt.Sprintf("action=add_backside&card_id=%s", cardID),
+						"displayText": fmt.Sprintf("我想為 %s 補拍背面", name),
+					},
+					"margin": "sm",
+				},
+				{
+					"type":   "button",
 					"style":  "primary",
 					"height": "sm",
 					"action": map[string]any{
@@ -592,20 +604,30 @@ func GetQuickReplyItems() *messaging_api.QuickReply {
 	}
 }
 
-// GetBacksideConfirmQuickReply returns the QuickReply asking if the card has a backside.
-func GetBacksideConfirmQuickReply() *messaging_api.QuickReply {
+// GetSavedCardQuickReply returns QuickReply items after saving a card, leading with backside enrichment.
+func GetSavedCardQuickReply(cardID string) *messaging_api.QuickReply {
+	base := GetQuickReplyItems()
+	items := make([]messaging_api.QuickReplyItem, 0, len(base.Items)+1)
+	items = append(items, messaging_api.QuickReplyItem{
+		Action: &messaging_api.PostbackAction{
+			Label:       "📸 補拍背面",
+			Data:        fmt.Sprintf("action=add_backside&card_id=%s", cardID),
+			DisplayText: "📸 補拍背面",
+		},
+	})
+	items = append(items, base.Items...)
+	return &messaging_api.QuickReply{Items: items}
+}
+
+// GetCancelBacksideQuickReply returns the QuickReply allowing the user to cancel backside capture.
+func GetCancelBacksideQuickReply() *messaging_api.QuickReply {
 	return &messaging_api.QuickReply{
 		Items: []messaging_api.QuickReplyItem{
 			{
 				Action: &messaging_api.PostbackAction{
-					Label: "有背面",
-					Data:  "action=backside_confirm&has_backside=yes",
-				},
-			},
-			{
-				Action: &messaging_api.PostbackAction{
-					Label: "沒有，直接儲存",
-					Data:  "action=backside_confirm&has_backside=no",
+					Label:       "取消",
+					Data:        "action=cancel_backside",
+					DisplayText: "取消補拍背面",
 				},
 			},
 		},

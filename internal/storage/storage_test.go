@@ -44,6 +44,23 @@ func TestStoreRepository_CRUDAndStatistics(t *testing.T) {
 		t.Errorf("unexpected updated card: %+v", updated)
 	}
 
+	// UpdateNamecard preserves CardID, Memo, and CreatedAt
+	origCreatedAt := updated.CreatedAt
+	if !repo.UpdateNamecard(ctx, "user-1", cid1, models.Namecard{
+		Name:    "王大明 David Wang",
+		Title:   "Staff Engineer",
+		Company: "Google Taiwan",
+		Address: "台北市信義區",
+		Phone:   "#886-02-1234-5678",
+		Email:   "daming@google.com",
+	}) {
+		t.Errorf("expected UpdateNamecard to succeed")
+	}
+	enriched := repo.GetCardByID(ctx, "user-1", cid1)
+	if enriched == nil || enriched.Name != "王大明 David Wang" || enriched.Memo != "在 GDG 活動認識" || enriched.CreatedAt != origCreatedAt || enriched.CardID != cid1 {
+		t.Errorf("expected UpdateNamecard to update fields while preserving memo/created_at/card_id, got %+v", enriched)
+	}
+
 	// Add duplicate email card and test RemoveRedundantData
 	repo.AddNamecard(ctx, card1, "user-1")
 	if len(repo.GetAllCards(ctx, "user-1")) != 2 {

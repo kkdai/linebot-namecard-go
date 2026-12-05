@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -118,6 +119,7 @@ func main() {
 
 			handler.SweepExpiredStates(r.Context())
 
+			var wg sync.WaitGroup
 			for _, ev := range cb.Events {
 				switch e := ev.(type) {
 				case webhook.MessageEvent:
@@ -128,8 +130,25 @@ func main() {
 							log.Printf("Error handling text event: %v", err)
 						}
 					case webhook.ImageMessageContent:
-						if err := handler.HandleImageEvent(r.Context(), e.ReplyToken, userID, m.Id); err != nil {
-							log.Printf("Error handling image event: %v", err)
+						if m.ImageSet != nil {
+							replyToken := e.ReplyToken
+							msgID := m.Id
+							imgSet := &bot.ImageSet{
+								ID:    m.ImageSet.Id,
+								Index: int(m.ImageSet.Index),
+								Total: int(m.ImageSet.Total),
+							}
+							wg.Add(1)
+							go func() {
+								defer wg.Done()
+								if err := handler.HandleImageEventWithSet(r.Context(), replyToken, userID, msgID, imgSet); err != nil {
+									log.Printf("Error handling image event: %v", err)
+								}
+							}()
+						} else {
+							if err := handler.HandleImageEvent(r.Context(), e.ReplyToken, userID, m.Id); err != nil {
+								log.Printf("Error handling image event: %v", err)
+							}
 						}
 					}
 				case webhook.PostbackEvent:
@@ -141,6 +160,7 @@ func main() {
 					}
 				}
 			}
+			wg.Wait()
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("OK"))
 

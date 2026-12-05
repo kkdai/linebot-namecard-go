@@ -64,7 +64,7 @@ func TestUserStateStore_SharedMemoryAndFirestorePersistence(t *testing.T) {
 	// Instance 1 writes user state
 	store1 := NewUserStateStore(firestoreBacking)
 	store1.Set(ctx, "user-1", models.UserState{
-		Action:    models.ActionPendingBacksideConfirm,
+		Action:    models.ActionAwaitingBacksideImage,
 		CardID:    "card-abc",
 		ExpiresAt: 1000,
 	})
@@ -75,7 +75,7 @@ func TestUserStateStore_SharedMemoryAndFirestorePersistence(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected user-1 state to be hydrated from Firestore")
 	}
-	if st.Action != models.ActionPendingBacksideConfirm || st.CardID != "card-abc" {
+	if st.Action != models.ActionAwaitingBacksideImage || st.CardID != "card-abc" {
 		t.Errorf("unexpected hydrated state: %+v", st)
 	}
 

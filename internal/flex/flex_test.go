@@ -144,6 +144,7 @@ func TestNamecardFlexMsgActions(t *testing.T) {
 		"action=send_email&card_id=card-1",
 		"action=add_memo&card_id=card-1",
 		"action=edit_card&card_id=card-1",
+		"action=add_backside&card_id=card-1",
 		"action=download_contact&card_id=card-1",
 	} {
 		if !slices.Contains(datas, expectedData) {

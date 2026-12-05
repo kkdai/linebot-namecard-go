@@ -17,6 +17,7 @@ import (
 type VisionClient interface {
 	GenerateJSONFromImage(ctx context.Context, imgBytes []byte, prompt string) (string, error)
 	GenerateJSONFromTwoImages(ctx context.Context, frontBytes, backBytes []byte, prompt string) (string, error)
+	EnrichJSONWithBackside(ctx context.Context, existingCardJSON string, backBytes []byte, prompt string) (string, error)
 }
 
 // NamecardSchema returns the structured output schema matching Python's NAMECARD_SCHEMA.
@@ -50,6 +51,15 @@ func NamecardSchema() *genai.Schema {
 			},
 		},
 		Required: []string{"name", "title", "company", "address", "phone", "email"},
+	}
+}
+
+// DoubleSidedNamecardSchema returns an array schema so Gemini always returns a JSON array:
+// 1 merged object for front+back of the same card, or 2 objects for two distinct cards.
+func DoubleSidedNamecardSchema() *genai.Schema {
+	return &genai.Schema{
+		Type:  genai.TypeArray,
+		Items: NamecardSchema(),
 	}
 }
 
@@ -93,15 +103,18 @@ func NewGenAIClient(ctx context.Context, projectID, location string) (*GenAIClie
 	}, nil
 }
 
-func (g *GenAIClient) generate(ctx context.Context, parts []*genai.Part) (string, error) {
+func (g *GenAIClient) generate(ctx context.Context, parts []*genai.Part, schema *genai.Schema) (string, error) {
 	modelName := g.ModelName
 	if modelName == "" {
 		modelName = config.GeminiModelName
 	}
+	if schema == nil {
+		schema = NamecardSchema()
+	}
 
 	genCfg := &genai.GenerateContentConfig{
 		ResponseMIMEType: "application/json",
-		ResponseSchema:   NamecardSchema(),
+		ResponseSchema:   schema,
 		Labels:           map[string]string{"client_id": "namecard"},
 	}
 
@@ -138,7 +151,7 @@ func (g *GenAIClient) GenerateJSONFromImage(ctx context.Context, imgBytes []byte
 		genai.NewPartFromText(prompt),
 		genai.NewPartFromBytes(jpegBytes, "image/jpeg"),
 	}
-	return g.generate(ctx, parts)
+	return g.generate(ctx, parts, NamecardSchema())
 }
 
 // GenerateJSONFromTwoImages extracts and merges structured namecard JSON from front and back card images.
@@ -156,5 +169,19 @@ func (g *GenAIClient) GenerateJSONFromTwoImages(ctx context.Context, frontBytes,
 		genai.NewPartFromBytes(frontJPEG, "image/jpeg"),
 		genai.NewPartFromBytes(backJPEG, "image/jpeg"),
 	}
-	return g.generate(ctx, parts)
+	return g.generate(ctx, parts, DoubleSidedNamecardSchema())
+}
+
+// EnrichJSONWithBackside merges an existing namecard's JSON fields with its backside image.
+func (g *GenAIClient) EnrichJSONWithBackside(ctx context.Context, existingCardJSON string, backBytes []byte, prompt string) (string, error) {
+	backJPEG, err := NormalizeToJPEG(backBytes)
+	if err != nil {
+		return "", fmt.Errorf("back image error: %w", err)
+	}
+	parts := []*genai.Part{
+		genai.NewPartFromText(prompt),
+		genai.NewPartFromText("既有名片資料（JSON）：\n" + existingCardJSON),
+		genai.NewPartFromBytes(backJPEG, "image/jpeg"),
+	}
+	return g.generate(ctx, parts, NamecardSchema())
 }

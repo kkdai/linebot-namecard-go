@@ -24,6 +24,7 @@ type CardRepository interface {
 	GetCardByID(ctx context.Context, userID, cardID string) *models.Namecard
 	GetNameFromCard(ctx context.Context, userID, cardID string) string
 	AddNamecard(ctx context.Context, card models.Namecard, userID string) string
+	UpdateNamecard(ctx context.Context, userID, cardID string, updated models.Namecard) bool
 	UpdateNamecardMemo(ctx context.Context, cardID, userID, memo string) bool
 	UpdateNamecardField(ctx context.Context, userID, cardID, field, value string) bool
 	CheckIfCardExists(ctx context.Context, card models.Namecard, userID string) string
@@ -210,6 +211,43 @@ func (r *StoreRepository) AddNamecard(ctx context.Context, card models.Namecard,
 	r.mu.Unlock()
 
 	return cardID
+}
+
+func (r *StoreRepository) UpdateNamecard(ctx context.Context, userID, cardID string, updated models.Namecard) bool {
+	existing := r.GetCardByID(ctx, userID, cardID)
+	if existing == nil {
+		return false
+	}
+	existing.Name = updated.Name
+	existing.Title = updated.Title
+	existing.Company = updated.Company
+	existing.Address = updated.Address
+	existing.Phone = updated.Phone
+	existing.Email = updated.Email
+
+	if r.rtdbCli != nil {
+		ref := r.rtdbCli.NewRef(fmt.Sprintf("%s/%s/%s", config.NamecardPath, userID, cardID))
+		_ = ref.Update(ctx, map[string]any{
+			"name":    existing.Name,
+			"title":   existing.Title,
+			"company": existing.Company,
+			"address": existing.Address,
+			"phone":   existing.Phone,
+			"email":   existing.Email,
+		})
+	}
+	if r.firestoreCli != nil {
+		docRef := r.firestoreCli.Collection(config.FirestoreNamecardCollection).Doc(userID).Collection("cards").Doc(cardID)
+		_, _ = docRef.Set(ctx, existing.ToMap())
+	}
+
+	r.mu.Lock()
+	if r.memCards[userID] == nil {
+		r.memCards[userID] = make(map[string]models.Namecard)
+	}
+	r.memCards[userID][cardID] = *existing
+	r.mu.Unlock()
+	return true
 }
 
 func (r *StoreRepository) UpdateNamecardMemo(ctx context.Context, cardID, userID, memo string) bool {

@@ -12,6 +12,7 @@ const (
 	FirestoreADKSessionCollection = "adk_sessions"
 	FirestoreADKMemoryCollection  = "adk_memories"
 	PendingBacksideTimeoutSeconds = 300
+	ImageSetPairTimeoutSeconds    = 5
 	GeminiModelName               = "gemini-3-flash-preview"
 )
 
@@ -24,10 +25,16 @@ name, title, address, email, phone, company.
 `
 
 const DoubleSidedImagePrompt = ImagePrompt + `
-這兩張圖片是同一張名片的正面與背面，請整合成一筆完整資料。
+請一律回傳 JSON array：
+- 如果這兩張圖片是同一張名片的正面與背面，請整合成一筆完整資料，回傳只包含 1 個合併後物件的 JSON array（若同一欄位中英文都有出現，如姓名、公司，請合併呈現，例如「王大明 David Wang」；若某欄位只有一面出現，直接採用該面的值；忽略明顯重複的資訊）。
+- 如果這兩張圖片明顯是不同人或不同公司的名片，請不要合併，回傳包含 2 個物件的 JSON array。
+`
+
+const EnrichBacksidePrompt = ImagePrompt + `
+以下提供的 JSON 是同一張名片既有的正面資料，附上的圖片是這張名片的背面，請整合成一筆完整資料。
 若同一欄位中英文都有出現（如姓名、公司），請合併呈現
 （例如「王大明 David Wang」）；
-若某欄位只有一面出現，直接採用該面的值；忽略明顯重複的資訊。
+若某欄位只有一面出現，直接採用該面的值；若既有資料該欄位為 N/A 或空白，請用背面資訊補齊；忽略明顯重複的資訊。
 `
 
 const AgentSystemInstruction = `你是一個聰明且親切的 LINE 名片助理。你的工作是幫助使用者管理名片資料。

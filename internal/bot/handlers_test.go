@@ -3,11 +3,16 @@ package bot
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/line/line-bot-sdk-go/v8/linebot/messaging_api"
 
 	"github.com/kkdai/linebot-namecard-go/internal/agent"
 	internalmem "github.com/kkdai/linebot-namecard-go/internal/memory"
@@ -16,38 +21,76 @@ import (
 )
 
 type fakeLineMessenger struct {
-	imageBytes []byte
-	lastToken  string
-	lastMsgs   []ReplyMessage
-	replyCount int
+	mu           sync.Mutex
+	imageBytes   []byte
+	imageByMsgID map[string][]byte
+	lastToken    string
+	lastMsgs     []ReplyMessage
+	replyCount   int
 }
 
 func (f *fakeLineMessenger) ReplyMessages(_ context.Context, replyToken string, msgs []ReplyMessage) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lastToken = replyToken
 	f.lastMsgs = msgs
 	f.replyCount++
 	return nil
 }
 
-func (f *fakeLineMessenger) GetMessageContent(_ context.Context, _ string) ([]byte, error) {
+func (f *fakeLineMessenger) GetMessageContent(_ context.Context, messageID string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.imageByMsgID != nil {
+		if b, ok := f.imageByMsgID[messageID]; ok {
+			return b, nil
+		}
+	}
 	return f.imageBytes, nil
 }
 
 type fakeVisionClient struct {
-	singleJSON string
-	mergeJSON  string
-	singleCall int
-	mergeCall  int
+	mu               sync.Mutex
+	singleJSON       string
+	singleJSONQueue  []string
+	mergeJSON        string
+	enrichJSON       string
+	singleCall       int
+	mergeCall        int
+	enrichCall       int
+	lastFrontBytes   []byte
+	lastBackBytes    []byte
+	lastExistingJSON string
 }
 
 func (v *fakeVisionClient) GenerateJSONFromImage(_ context.Context, _ []byte, _ string) (string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	v.singleCall++
+	if len(v.singleJSONQueue) > 0 {
+		out := v.singleJSONQueue[0]
+		v.singleJSONQueue = v.singleJSONQueue[1:]
+		return out, nil
+	}
 	return v.singleJSON, nil
 }
 
-func (v *fakeVisionClient) GenerateJSONFromTwoImages(_ context.Context, _, _ []byte, _ string) (string, error) {
+func (v *fakeVisionClient) GenerateJSONFromTwoImages(_ context.Context, frontBytes, backBytes []byte, _ string) (string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	v.mergeCall++
+	v.lastFrontBytes = frontBytes
+	v.lastBackBytes = backBytes
 	return v.mergeJSON, nil
+}
+
+func (v *fakeVisionClient) EnrichJSONWithBackside(_ context.Context, existingCardJSON string, backBytes []byte, _ string) (string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.enrichCall++
+	v.lastExistingJSON = existingCardJSON
+	v.lastBackBytes = backBytes
+	return v.enrichJSON, nil
 }
 
 type fakeQueryEngine struct {
@@ -82,7 +125,54 @@ const (
 	mergedCardJSON = `{"name":"王大明 David Wang","title":"工程師","company":"測試公司","address":"台北市","phone":"#886-02-1234-5678","email":"david@example.com"}`
 )
 
-func TestHandleImageEvent_SingleAndDoubleSidedFlow(t *testing.T) {
+func TestHandleImageEvent_SingleCardSavesImmediately(t *testing.T) {
+	ctx := context.Background()
+	frontBytes := makeJPEG(color.White)
+
+	line := &fakeLineMessenger{imageBytes: frontBytes}
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	stateStore := internalmem.NewUserStateStore(nil)
+	vision := &fakeVisionClient{singleJSON: testCardJSON}
+	h := NewBotHandler(line, repo, stateStore, vision, nil)
+
+	if err := h.HandleImageEvent(ctx, "token-1", "user-1", "msg-1"); err != nil {
+		t.Fatalf("HandleImageEvent failed: %v", err)
+	}
+	if vision.singleCall != 1 {
+		t.Fatalf("expected 1 single OCR call, got %d", vision.singleCall)
+	}
+	if _, ok := stateStore.Get(ctx, "user-1"); ok {
+		t.Fatalf("expected no pending user state after single card save")
+	}
+
+	cards := repo.GetAllCards(ctx, "user-1")
+	if len(cards) != 1 {
+		t.Fatalf("expected 1 saved card immediately, got %d", len(cards))
+	}
+	var savedID string
+	for id, c := range cards {
+		savedID = id
+		if c.Name != "王大明" {
+			t.Errorf("expected saved card name '王大明', got %q", c.Name)
+		}
+	}
+
+	if len(line.lastMsgs) != 2 || line.lastMsgs[0].Type != "flex" || line.lastMsgs[1].Type != "text" {
+		t.Fatalf("expected flex + text reply, got %+v", line.lastMsgs)
+	}
+	if strings.Contains(line.lastMsgs[1].Text, "還有背面嗎") {
+		t.Errorf("should not ask blocking backside question, got %q", line.lastMsgs[1].Text)
+	}
+	if line.lastMsgs[1].QuickReply == nil || len(line.lastMsgs[1].QuickReply.Items) == 0 {
+		t.Fatalf("expected quick reply with add_backside entry")
+	}
+	firstAction, ok := line.lastMsgs[1].QuickReply.Items[0].Action.(*messaging_api.PostbackAction)
+	if !ok || firstAction.Data != "action=add_backside&card_id="+savedID {
+		t.Errorf("expected first quick reply action to be add_backside for %s, got %+v", savedID, line.lastMsgs[1].QuickReply.Items[0].Action)
+	}
+}
+
+func TestHandleImageEvent_AddBacksideEnrichesExistingCard(t *testing.T) {
 	ctx := context.Background()
 	frontBytes := makeJPEG(color.White)
 	backBytes := makeJPEG(color.Black)
@@ -90,59 +180,82 @@ func TestHandleImageEvent_SingleAndDoubleSidedFlow(t *testing.T) {
 	line := &fakeLineMessenger{imageBytes: frontBytes}
 	repo := storage.NewStoreRepository(nil, nil, nil, "")
 	stateStore := internalmem.NewUserStateStore(nil)
-	vision := &fakeVisionClient{singleJSON: testCardJSON, mergeJSON: mergedCardJSON}
+	vision := &fakeVisionClient{singleJSON: testCardJSON, enrichJSON: mergedCardJSON}
 	h := NewBotHandler(line, repo, stateStore, vision, nil)
 
-	// 1. Fresh image asks about backside and does not save yet
+	// 1. Scan front -> saved immediately
 	if err := h.HandleImageEvent(ctx, "token-1", "user-1", "msg-1"); err != nil {
-		t.Fatalf("HandleImageEvent failed: %v", err)
-	}
-	if vision.singleCall != 1 || len(repo.GetAllCards(ctx, "user-1")) != 0 {
-		t.Fatalf("expected 1 single OCR call and 0 saved cards")
-	}
-	st, ok := stateStore.Get(ctx, "user-1")
-	if !ok || st.Action != models.ActionPendingBacksideConfirm || st.CardObj.Name != "王大明" {
-		t.Fatalf("unexpected state after front image: %+v", st)
-	}
-	if len(line.lastMsgs) != 1 || !strings.Contains(line.lastMsgs[0].Text, "還有背面嗎") {
-		t.Errorf("expected backside confirmation prompt, got %+v", line.lastMsgs)
-	}
-
-	// 2. User clicks "有背面" (backside_confirm&has_backside=yes)
-	if err := h.HandlePostbackEvent(ctx, "token-2", "user-1", "action=backside_confirm&has_backside=yes"); err != nil {
-		t.Fatalf("HandlePostbackEvent failed: %v", err)
-	}
-	st, ok = stateStore.Get(ctx, "user-1")
-	if !ok || st.Action != models.ActionAwaitingBacksideImage {
-		t.Fatalf("expected awaiting_backside_image state, got %+v", st)
-	}
-	if !strings.Contains(line.lastMsgs[0].Text, "背面照片") {
-		t.Errorf("expected prompt for backside photo, got %+v", line.lastMsgs)
-	}
-
-	// 3. User sends backside image -> merges and saves
-	line.imageBytes = backBytes
-	if err := h.HandleImageEvent(ctx, "token-3", "user-1", "msg-2"); err != nil {
-		t.Fatalf("HandleImageEvent backside failed: %v", err)
-	}
-	if vision.mergeCall != 1 {
-		t.Errorf("expected 1 merge call, got %d", vision.mergeCall)
-	}
-	if _, ok := stateStore.Get(ctx, "user-1"); ok {
-		t.Errorf("expected user state to be cleared after merge")
+		t.Fatalf("HandleImageEvent front failed: %v", err)
 	}
 	cards := repo.GetAllCards(ctx, "user-1")
 	if len(cards) != 1 {
 		t.Fatalf("expected 1 saved card, got %d", len(cards))
 	}
-	for _, c := range cards {
-		if c.Name != "王大明 David Wang" {
-			t.Errorf("expected merged name '王大明 David Wang', got %q", c.Name)
-		}
+	var cardID string
+	var origCreatedAt string
+	for id, c := range cards {
+		cardID = id
+		origCreatedAt = c.CreatedAt
+	}
+
+	// Add a memo before enriching backside to verify memo & created_at are preserved
+	if !repo.UpdateNamecardMemo(ctx, cardID, "user-1", "在展場認識") {
+		t.Fatalf("failed to set memo on saved card")
+	}
+
+	// 2. Click "📸 補拍背面"
+	if err := h.HandlePostbackEvent(ctx, "token-2", "user-1", "action=add_backside&card_id="+cardID); err != nil {
+		t.Fatalf("HandlePostbackEvent add_backside failed: %v", err)
+	}
+	st, ok := stateStore.Get(ctx, "user-1")
+	if !ok || st.Action != models.ActionAwaitingBacksideImage || st.CardID != cardID {
+		t.Fatalf("expected awaiting_backside_image state with cardID %s, got %+v", cardID, st)
+	}
+	if len(line.lastMsgs) != 1 || !strings.Contains(line.lastMsgs[0].Text, "請傳送背面照片") {
+		t.Errorf("expected prompt for backside photo, got %+v", line.lastMsgs)
+	}
+	if line.lastMsgs[0].QuickReply == nil || len(line.lastMsgs[0].QuickReply.Items) == 0 {
+		t.Errorf("expected cancel quick reply when awaiting backside photo")
+	}
+
+	// 3. Send backside image -> enriches the SAME card without creating a second one
+	line.imageBytes = backBytes
+	if err := h.HandleImageEvent(ctx, "token-3", "user-1", "msg-2"); err != nil {
+		t.Fatalf("HandleImageEvent backside failed: %v", err)
+	}
+	if vision.enrichCall != 1 {
+		t.Errorf("expected 1 enrich call, got %d", vision.enrichCall)
+	}
+	if !strings.Contains(vision.lastExistingJSON, "王大明") {
+		t.Errorf("expected existing card JSON to be passed to EnrichJSONWithBackside, got %q", vision.lastExistingJSON)
+	}
+	if _, ok := stateStore.Get(ctx, "user-1"); ok {
+		t.Errorf("expected user state to be cleared after backside enrichment")
+	}
+
+	cardsAfter := repo.GetAllCards(ctx, "user-1")
+	if len(cardsAfter) != 1 {
+		t.Fatalf("expected still 1 card (updated in place), got %d", len(cardsAfter))
+	}
+	updated := repo.GetCardByID(ctx, "user-1", cardID)
+	if updated == nil {
+		t.Fatalf("expected card %s to still exist", cardID)
+	}
+	if updated.Name != "王大明 David Wang" {
+		t.Errorf("expected enriched name '王大明 David Wang', got %q", updated.Name)
+	}
+	if updated.Memo != "在展場認識" {
+		t.Errorf("expected memo to be preserved, got %q", updated.Memo)
+	}
+	if updated.CreatedAt != origCreatedAt {
+		t.Errorf("expected created_at %q to be preserved, got %q", origCreatedAt, updated.CreatedAt)
+	}
+	if len(line.lastMsgs) != 2 || line.lastMsgs[0].Type != "flex" || !strings.Contains(line.lastMsgs[1].Text, "已補上背面資訊") {
+		t.Errorf("expected updated flex + backside enriched confirmation, got %+v", line.lastMsgs)
 	}
 }
 
-func TestHandlePostback_StaleBacksideConfirmDoesNotClearUnrelatedState(t *testing.T) {
+func TestHandlePostback_CancelBacksideDoesNotClearUnrelatedState(t *testing.T) {
 	ctx := context.Background()
 	line := &fakeLineMessenger{}
 	repo := storage.NewStoreRepository(nil, nil, nil, "")
@@ -155,7 +268,7 @@ func TestHandlePostback_StaleBacksideConfirmDoesNotClearUnrelatedState(t *testin
 		Field:  "phone",
 	})
 
-	if err := h.HandlePostbackEvent(ctx, "token-1", "user-1", "action=backside_confirm&has_backside=yes"); err != nil {
+	if err := h.HandlePostbackEvent(ctx, "token-1", "user-1", "action=cancel_backside"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -163,34 +276,291 @@ func TestHandlePostback_StaleBacksideConfirmDoesNotClearUnrelatedState(t *testin
 	if !ok || st.Action != models.ActionEditingField {
 		t.Errorf("expected editing_field state to be preserved, got %+v", st)
 	}
-	if !strings.Contains(line.lastMsgs[0].Text, "過期") {
-		t.Errorf("expected expired reply message, got %+v", line.lastMsgs)
-	}
-}
 
-func TestHandleTextEvent_InterruptsPendingBacksideState(t *testing.T) {
-	ctx := context.Background()
-	line := &fakeLineMessenger{}
-	repo := storage.NewStoreRepository(nil, nil, nil, "")
-	stateStore := internalmem.NewUserStateStore(nil)
-	qe := &fakeQueryEngine{
-		result: &agent.SmartQueryResult{ReplyText: "搜尋結果"},
-	}
-	h := NewBotHandler(line, repo, stateStore, nil, qe)
-
+	// Now set awaiting_backside_image and verify cancel_backside clears it
 	stateStore.Set(ctx, "user-1", models.UserState{
-		Action:    models.ActionPendingBacksideConfirm,
+		Action:    models.ActionAwaitingBacksideImage,
+		CardID:    "card-x",
 		ExpiresAt: 9999999999,
 	})
-
-	if err := h.HandleTextEvent(ctx, "token-1", "user-1", "幫我查一下王大明"); err != nil {
+	if err := h.HandlePostbackEvent(ctx, "token-2", "user-1", "action=cancel_backside"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if _, ok := stateStore.Get(ctx, "user-1"); ok {
-		t.Errorf("expected pending_backside_confirm state to be cleared on text interrupt")
+		t.Errorf("expected awaiting_backside_image state to be cleared on cancel_backside")
+	}
+}
+
+func TestHandleTextEvent_InterruptsAwaitingBacksideWithoutLosingCard(t *testing.T) {
+	ctx := context.Background()
+	line := &fakeLineMessenger{imageBytes: makeJPEG(color.White)}
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	stateStore := internalmem.NewUserStateStore(nil)
+	vision := &fakeVisionClient{singleJSON: testCardJSON}
+	qe := &fakeQueryEngine{
+		result: &agent.SmartQueryResult{ReplyText: "搜尋結果"},
+	}
+	h := NewBotHandler(line, repo, stateStore, vision, qe)
+
+	// Save card and enter awaiting_backside_image
+	if err := h.HandleImageEvent(ctx, "token-img", "user-1", "msg-1"); err != nil {
+		t.Fatalf("HandleImageEvent failed: %v", err)
+	}
+	var savedID string
+	for id := range repo.GetAllCards(ctx, "user-1") {
+		savedID = id
+	}
+	if err := h.HandlePostbackEvent(ctx, "token-pb", "user-1", "action=add_backside&card_id="+savedID); err != nil {
+		t.Fatalf("HandlePostbackEvent failed: %v", err)
+	}
+
+	// User types a text message instead of sending backside photo
+	if err := h.HandleTextEvent(ctx, "token-txt", "user-1", "幫我查一下王大明"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := stateStore.Get(ctx, "user-1"); ok {
+		t.Errorf("expected awaiting_backside_image state to be cleared on text interrupt")
 	}
 	if qe.called != 1 || qe.lastMsg != "幫我查一下王大明" {
 		t.Errorf("expected SmartQueryEngine to be called with '幫我查一下王大明'")
+	}
+	// Crucial: the saved card must NOT be lost!
+	if card := repo.GetCardByID(ctx, "user-1", savedID); card == nil || card.Name != "王大明" {
+		t.Errorf("expected saved card %s to remain intact after text interrupt, got %+v", savedID, card)
+	}
+}
+
+func TestHandleImageEvent_AwaitingBacksideTimeoutDoesNotLoseCard(t *testing.T) {
+	ctx := context.Background()
+	line := &fakeLineMessenger{imageBytes: makeJPEG(color.White)}
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	stateStore := internalmem.NewUserStateStore(nil)
+	vision := &fakeVisionClient{
+		singleJSONQueue: []string{
+			testCardJSON,
+			`{"name":"李小華","title":"PM","company":"另一家公司","address":"新竹市","phone":"#886-03-1111-2222","email":"hua@example.com"}`,
+		},
+	}
+	now := 1000.0
+	h := NewBotHandler(line, repo, stateStore, vision, nil)
+	h.NowFunc = func() float64 { return now }
+
+	if err := h.HandleImageEvent(ctx, "token-1", "user-1", "msg-1"); err != nil {
+		t.Fatalf("first image failed: %v", err)
+	}
+	var firstID string
+	for id := range repo.GetAllCards(ctx, "user-1") {
+		firstID = id
+	}
+	if err := h.HandlePostbackEvent(ctx, "token-2", "user-1", "action=add_backside&card_id="+firstID); err != nil {
+		t.Fatalf("add_backside failed: %v", err)
+	}
+
+	// Advance clock past timeout
+	now += 400.0
+	if err := h.HandleImageEvent(ctx, "token-3", "user-1", "msg-2"); err != nil {
+		t.Fatalf("second image after timeout failed: %v", err)
+	}
+	if vision.enrichCall != 0 || vision.singleCall != 2 {
+		t.Errorf("expected 0 enrich calls and 2 single calls after timeout, got enrich=%d single=%d", vision.enrichCall, vision.singleCall)
+	}
+	if len(repo.GetAllCards(ctx, "user-1")) != 2 {
+		t.Fatalf("expected 2 saved cards (first preserved, second added), got %d", len(repo.GetAllCards(ctx, "user-1")))
+	}
+}
+
+func TestHandleImageEvent_ConsecutiveScansSaveAllCards(t *testing.T) {
+	ctx := context.Background()
+	const totalCards = 5
+
+	queue := make([]string, 0, totalCards)
+	for i := 1; i <= totalCards; i++ {
+		queue = append(queue, fmt.Sprintf(
+			`{"name":"聯絡人%d","title":"工程師","company":"公司%d","address":"台北市","phone":"#886-02-0000-000%d","email":"user%d@example.com"}`,
+			i, i, i, i,
+		))
+	}
+
+	line := &fakeLineMessenger{imageBytes: makeJPEG(color.White)}
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	stateStore := internalmem.NewUserStateStore(nil)
+	vision := &fakeVisionClient{singleJSONQueue: queue}
+	h := NewBotHandler(line, repo, stateStore, vision, nil)
+
+	for i := 1; i <= totalCards; i++ {
+		if err := h.HandleImageEvent(ctx, fmt.Sprintf("token-%d", i), "user-1", fmt.Sprintf("msg-%d", i)); err != nil {
+			t.Fatalf("scan %d failed: %v", i, err)
+		}
+	}
+
+	cards := repo.GetAllCards(ctx, "user-1")
+	if len(cards) != totalCards {
+		t.Fatalf("expected %d saved cards after consecutive scans, got %d", totalCards, len(cards))
+	}
+}
+
+func TestHandleImageEventWithSet_TimeoutFallbackSavesSingleCard(t *testing.T) {
+	ctx := context.Background()
+	frontBytes := makeJPEG(color.White)
+
+	line := &fakeLineMessenger{
+		imageByMsgID: map[string][]byte{
+			"msg-only-one": frontBytes,
+		},
+	}
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	stateStore := internalmem.NewUserStateStore(nil)
+	vision := &fakeVisionClient{singleJSON: testCardJSON}
+	h := NewBotHandler(line, repo, stateStore, vision, nil)
+	h.ImageSetPairTimeout = 40 * time.Millisecond
+
+	// Only 1 image of a Total==2 set arrives (e.g. peer went to another instance or never arrived).
+	if err := h.HandleImageEventWithSet(ctx, "tok-single", "user-1", "msg-only-one", &ImageSet{ID: "set-timeout", Index: 1, Total: 2}); err != nil {
+		t.Fatalf("HandleImageEventWithSet failed: %v", err)
+	}
+	if vision.singleCall != 1 || vision.mergeCall != 0 {
+		t.Fatalf("expected 1 single OCR call and 0 merge calls after timeout, got single=%d merge=%d", vision.singleCall, vision.mergeCall)
+	}
+	if line.replyCount != 1 || line.lastToken != "tok-single" {
+		t.Fatalf("expected 1 reply using own replyToken 'tok-single', got count=%d token=%q", line.replyCount, line.lastToken)
+	}
+	if len(repo.GetAllCards(ctx, "user-1")) != 1 {
+		t.Fatalf("expected 1 card saved after timeout fallback, got %d", len(repo.GetAllCards(ctx, "user-1")))
+	}
+}
+
+func TestHandleImageEventWithSet_ConcurrentOutOfOrderMergeRepliesOnce(t *testing.T) {
+	ctx := context.Background()
+	frontBytes := makeJPEG(color.White)
+	backBytes := makeJPEG(color.Black)
+
+	line := &fakeLineMessenger{
+		imageByMsgID: map[string][]byte{
+			"msg-front": frontBytes,
+			"msg-back":  backBytes,
+		},
+	}
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	stateStore := internalmem.NewUserStateStore(nil)
+	vision := &fakeVisionClient{mergeJSON: mergedCardJSON}
+	h := NewBotHandler(line, repo, stateStore, vision, nil)
+	h.ImageSetPairTimeout = 2 * time.Second
+
+	// Index=2 arrives first in a goroutine and blocks waiting for Index=1.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errCh := make(chan error, 2)
+
+	go func() {
+		defer wg.Done()
+		errCh <- h.HandleImageEventWithSet(ctx, "tok-back", "user-1", "msg-back", &ImageSet{ID: "set-ooo", Index: 2, Total: 2})
+	}()
+
+	// Wait until Index=2 has registered in pendingImageSet so out-of-order arrival is deterministic.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		h.imageSetMu.Lock()
+		_, registered := h.pendingImageSet["user-1:set-ooo"]
+		h.imageSetMu.Unlock()
+		if registered {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	go func() {
+		defer wg.Done()
+		errCh <- h.HandleImageEventWithSet(ctx, "tok-front", "user-1", "msg-front", &ImageSet{ID: "set-ooo", Index: 1, Total: 2})
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("unexpected error in concurrent pairing: %v", err)
+		}
+	}
+
+	if vision.mergeCall != 1 || vision.singleCall != 0 {
+		t.Fatalf("expected 1 merge call and 0 single calls, got merge=%d single=%d", vision.mergeCall, vision.singleCall)
+	}
+	if line.replyCount != 1 {
+		t.Fatalf("expected exactly 1 reply for paired images, got %d", line.replyCount)
+	}
+	if !bytes.Equal(vision.lastFrontBytes, frontBytes) || !bytes.Equal(vision.lastBackBytes, backBytes) {
+		t.Errorf("expected images to be ordered by Index (front=Index1, back=Index2)")
+	}
+	cards := repo.GetAllCards(ctx, "user-1")
+	if len(cards) != 1 {
+		t.Fatalf("expected 1 merged card saved, got %d", len(cards))
+	}
+	for _, c := range cards {
+		if c.Name != "王大明 David Wang" {
+			t.Errorf("expected merged name '王大明 David Wang', got %q", c.Name)
+		}
+	}
+}
+
+func TestHandleImageEventWithSet_TwoDifferentCardsArraySavesTwoCards(t *testing.T) {
+	ctx := context.Background()
+	img1 := makeJPEG(color.White)
+	img2 := makeJPEG(color.Black)
+
+	line := &fakeLineMessenger{
+		imageByMsgID: map[string][]byte{
+			"msg-a": img1,
+			"msg-b": img2,
+		},
+	}
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	stateStore := internalmem.NewUserStateStore(nil)
+	twoDifferentCardsJSON := `[
+		{"name":"王大明","title":"工程師","company":"甲公司","address":"台北市","phone":"#886-02-1111-1111","email":"a@comp-a.com"},
+		{"name":"陳小美","title":"經理","company":"乙公司","address":"新竹市","phone":"#886-03-2222-2222","email":"b@comp-b.com"}
+	]`
+	vision := &fakeVisionClient{mergeJSON: twoDifferentCardsJSON}
+	h := NewBotHandler(line, repo, stateStore, vision, nil)
+	h.ImageSetPairTimeout = 2 * time.Second
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = h.HandleImageEventWithSet(ctx, "tok-a", "user-1", "msg-a", &ImageSet{ID: "set-diff", Index: 1, Total: 2})
+	}()
+	go func() {
+		defer wg.Done()
+		_ = h.HandleImageEventWithSet(ctx, "tok-b", "user-1", "msg-b", &ImageSet{ID: "set-diff", Index: 2, Total: 2})
+	}()
+	wg.Wait()
+
+	if vision.mergeCall != 1 {
+		t.Fatalf("expected 1 two-image Vision call, got %d", vision.mergeCall)
+	}
+	cards := repo.GetAllCards(ctx, "user-1")
+	if len(cards) != 2 {
+		t.Fatalf("expected 2 separate cards saved when Gemini returns JSON array, got %d", len(cards))
+	}
+	if line.replyCount != 1 {
+		t.Fatalf("expected 1 reply containing both cards, got %d", line.replyCount)
+	}
+	if len(line.lastMsgs) != 3 || line.lastMsgs[0].Type != "flex" || line.lastMsgs[1].Type != "flex" || line.lastMsgs[2].Type != "text" {
+		t.Errorf("expected 2 flex messages + 1 summary text (<= 5 LINE limit), got %+v", line.lastMsgs)
+	}
+
+	// Also verify Total > 2 is treated as independent batch cards
+	vision.singleJSONQueue = []string{
+		`{"name":"批次1","title":"T1","company":"C1","address":"A1","phone":"P1","email":"b1@example.com"}`,
+		`{"name":"批次2","title":"T2","company":"C2","address":"A2","phone":"P2","email":"b2@example.com"}`,
+		`{"name":"批次3","title":"T3","company":"C3","address":"A3","phone":"P3","email":"b3@example.com"}`,
+	}
+	for i := 1; i <= 3; i++ {
+		if err := h.HandleImageEventWithSet(ctx, fmt.Sprintf("tok-b%d", i), "user-3", "msg-a", &ImageSet{ID: "set-3", Index: i, Total: 3}); err != nil {
+			t.Fatalf("batch image %d failed: %v", i, err)
+		}
+	}
+	if len(repo.GetAllCards(ctx, "user-3")) != 3 {
+		t.Fatalf("expected 3 independent cards for Total==3, got %d", len(repo.GetAllCards(ctx, "user-3")))
 	}
 }
 
