@@ -1,5 +1,7 @@
 # LINE Bot Namecard Assistant (Golang + Google ADK + Firestore)
 
+[![CI](https://github.com/kkdai/linebot-namecard-go/actions/workflows/ci.yml/badge.svg)](https://github.com/kkdai/linebot-namecard-go/actions/workflows/ci.yml)
+
 這是一個基於 **Golang**、**Google Agent Development Kit (`google.golang.org/adk`)**、**Gemini Vision (`gemini-3-flash-preview`)** 與 **Cloud Firestore** 打造的 LINE 智慧名片管理機器人，完整移植並升級自 [`kkdai/linebot-namecard-python`](https://github.com/kkdai/linebot-namecard-python)。
 
 詳細遷移評估與架構規劃請參閱 **[ROADMAP.md](./ROADMAP.md)**。
@@ -26,11 +28,31 @@
 
 ## 快速開始與測試
 
-```bash
-# 執行全部單元測試
-go test -v ./...
+### 本地驗證（與 CI 相同步驟）
 
-# 本地啟動伺服器
+```bash
+# 編譯、靜態分析與單元測試（含 race detector）
+go build ./...
+go vet ./...
+go test -race -count=1 ./...
+go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
+# 本地端到端煙霧測試（使用假憑證，不需 Docker 與雲端 Secret）
+MODE=go DOCKER_BUILD=0 ./scripts/local_test.sh
+```
+
+### OCR 辨識品質回歸測試
+
+需要有效的 GCP Project ID 與 Application Default Credentials (ADC)，詳細資料集格式與 GitHub Actions 手動接法請參閱 [`eval/cards/README.md`](./eval/cards/README.md)：
+
+```bash
+gcloud auth application-default login
+PROJECT_ID="YOUR_GCP_PROJECT_ID" go run ./cmd/ocr-eval -dir eval/cards
+```
+
+### 本地啟動伺服器
+
+```bash
 export ChannelSecret="YOUR_CHANNEL_SECRET"
 export ChannelAccessToken="YOUR_CHANNEL_ACCESS_TOKEN"
 export PROJECT_ID="YOUR_GCP_PROJECT_ID"
