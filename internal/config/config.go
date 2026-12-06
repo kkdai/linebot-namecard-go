@@ -29,6 +29,7 @@ const (
 	ADKSessionIdleTimeoutSeconds   = 1800
 	ADKSessionMaxEvents            = 40
 	ADKSessionMaxPayloadBytes      = 256 * 1024
+	ADKSessionDeleteTimeoutSeconds = 5
 	GeminiModelName                = "gemini-3-flash-preview"
 )
 

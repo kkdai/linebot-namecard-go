@@ -680,14 +680,10 @@ func (m *concurrentDisplayModel) Name() string { return "mock-concurrent-display
 func (m *concurrentDisplayModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		var queryText string
-		hasDisplayResponse := false
 		for _, c := range req.Contents {
 			for _, p := range c.Parts {
 				if p == nil {
 					continue
-				}
-				if p.FunctionResponse != nil && p.FunctionResponse.Name == "display_namecard" {
-					hasDisplayResponse = true
 				}
 				if c.Role == genai.RoleUser && p.Text != "" {
 					queryText = p.Text
@@ -698,6 +694,18 @@ func (m *concurrentDisplayModel) GenerateContent(_ context.Context, req *model.L
 		cardID := "card-A"
 		if strings.Contains(queryText, "find-B") {
 			cardID = "card-B"
+		}
+
+		hasDisplayResponse := false
+		for _, c := range req.Contents {
+			for _, p := range c.Parts {
+				if p == nil || p.FunctionResponse == nil || p.FunctionResponse.Name != "display_namecard" {
+					continue
+				}
+				if msg, ok := p.FunctionResponse.Response["message"].(string); ok && strings.Contains(msg, cardID) {
+					hasDisplayResponse = true
+				}
+			}
 		}
 
 		if !hasDisplayResponse {

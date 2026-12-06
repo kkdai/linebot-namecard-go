@@ -146,6 +146,8 @@ type ADKService struct {
 
 	sessionMu          sync.Mutex
 	activeSessions     map[string]activeSessionState
+	inflightSessions   map[string]int
+	pendingDeletes     map[string]bool
 	sessionSeq         uint64
 	SessionIdleTimeout time.Duration
 	SessionMaxEvents   int
@@ -193,6 +195,8 @@ func NewADKService(
 		memoryService:      memorySvc,
 		llmModel:           llm,
 		activeSessions:     make(map[string]activeSessionState),
+		inflightSessions:   make(map[string]int),
+		pendingDeletes:     make(map[string]bool),
 		SessionIdleTimeout: time.Duration(config.ADKSessionIdleTimeoutSeconds) * time.Second,
 		SessionMaxEvents:   config.ADKSessionMaxEvents,
 	}
@@ -237,7 +241,7 @@ func (s *ADKService) now() time.Time {
 	return time.Now()
 }
 
-func (s *ADKService) resolveSessionID(ctx context.Context, userID string) string {
+func (s *ADKService) resolveSessionID(ctx context.Context, userID string) (string, func()) {
 	now := s.now()
 	idleTimeout := s.SessionIdleTimeout
 	if idleTimeout <= 0 {
@@ -253,7 +257,7 @@ func (s *ADKService) resolveSessionID(ctx context.Context, userID string) string
 	s.sessionMu.Unlock()
 
 	needRotate := !exists || state.sessionID == "" || now.Sub(state.lastActive) >= idleTimeout
-	if !needRotate {
+	if !needRotate && s.sessionService != nil {
 		if resp, err := s.sessionService.Get(ctx, &session.GetRequest{
 			AppName:   AppName,
 			UserID:    userID,
@@ -267,46 +271,123 @@ func (s *ADKService) resolveSessionID(ctx context.Context, userID string) string
 
 	var oldSessionID string
 	var resolvedID string
+	var deleteNow string
 
 	s.sessionMu.Lock()
+	if s.activeSessions == nil {
+		s.activeSessions = make(map[string]activeSessionState)
+	}
+	if s.inflightSessions == nil {
+		s.inflightSessions = make(map[string]int)
+	}
+	if s.pendingDeletes == nil {
+		s.pendingDeletes = make(map[string]bool)
+	}
+
 	current := s.activeSessions[userID]
-	if needRotate {
-		if current.sessionID != "" && current.sessionID != state.sessionID && now.Sub(current.lastActive) < idleTimeout {
-			s.activeSessions[userID] = activeSessionState{
-				sessionID:  current.sessionID,
-				lastActive: now,
-			}
-			resolvedID = current.sessionID
-		} else {
-			oldSessionID = current.sessionID
-			s.sessionSeq++
-			newID := fmt.Sprintf("%s:%d-%d", userID, now.Unix(), s.sessionSeq)
-			s.activeSessions[userID] = activeSessionState{
-				sessionID:  newID,
-				lastActive: now,
-			}
-			resolvedID = newID
-		}
-	} else {
+	lastActive := now
+	if current.lastActive.After(lastActive) {
+		lastActive = current.lastActive
+	}
+
+	switch {
+	case current.sessionID == "" || now.Sub(current.lastActive) >= idleTimeout:
+		// No active session or idle timeout exceeded: rotate under the lock.
+		oldSessionID = current.sessionID
+		s.sessionSeq++
+		newID := fmt.Sprintf("%s:%d-%d", userID, now.Unix(), s.sessionSeq)
 		s.activeSessions[userID] = activeSessionState{
-			sessionID:  state.sessionID,
+			sessionID:  newID,
 			lastActive: now,
 		}
-		resolvedID = state.sessionID
+		resolvedID = newID
+	case current.sessionID != state.sessionID:
+		// Another request rotated while we were unlocked: adopt the newly active
+		// session instead of writing back our stale snapshot.
+		s.activeSessions[userID] = activeSessionState{
+			sessionID:  current.sessionID,
+			lastActive: lastActive,
+		}
+		resolvedID = current.sessionID
+	case needRotate:
+		// Active session is unchanged and reached the event cap: rotate now.
+		oldSessionID = current.sessionID
+		s.sessionSeq++
+		newID := fmt.Sprintf("%s:%d-%d", userID, now.Unix(), s.sessionSeq)
+		s.activeSessions[userID] = activeSessionState{
+			sessionID:  newID,
+			lastActive: now,
+		}
+		resolvedID = newID
+	default:
+		// Active session is unchanged and still within idle/event limits: keep it.
+		s.activeSessions[userID] = activeSessionState{
+			sessionID:  current.sessionID,
+			lastActive: lastActive,
+		}
+		resolvedID = current.sessionID
+	}
+
+	s.inflightSessions[resolvedID]++
+	if oldSessionID != "" {
+		if s.inflightSessions[oldSessionID] > 0 {
+			s.pendingDeletes[oldSessionID] = true
+		} else {
+			delete(s.pendingDeletes, oldSessionID)
+			deleteNow = oldSessionID
+		}
 	}
 	s.sessionMu.Unlock()
 
-	if oldSessionID != "" {
-		if err := s.sessionService.Delete(ctx, &session.DeleteRequest{
-			AppName:   AppName,
-			UserID:    userID,
-			SessionID: oldSessionID,
-		}); err != nil {
-			log.Printf("agent.resolveSessionID: delete rotated session failed (userID=%s sessionID=%s): %v", redact.UserID(userID), redact.SessionID(oldSessionID), err)
-		}
+	if deleteNow != "" {
+		s.deleteRotatedSession(ctx, "resolveSessionID", userID, deleteNow)
 	}
 
-	return resolvedID
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			s.releaseSession(ctx, userID, resolvedID)
+		})
+	}
+	return resolvedID, release
+}
+
+func (s *ADKService) releaseSession(ctx context.Context, userID, sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	var shouldDelete bool
+
+	s.sessionMu.Lock()
+	if n := s.inflightSessions[sessionID] - 1; n > 0 {
+		s.inflightSessions[sessionID] = n
+	} else {
+		delete(s.inflightSessions, sessionID)
+		if s.pendingDeletes[sessionID] && s.activeSessions[userID].sessionID != sessionID {
+			delete(s.pendingDeletes, sessionID)
+			shouldDelete = true
+		}
+	}
+	s.sessionMu.Unlock()
+
+	if shouldDelete {
+		s.deleteRotatedSession(ctx, "releaseSession", userID, sessionID)
+	}
+}
+
+func (s *ADKService) deleteRotatedSession(ctx context.Context, caller, userID, sessionID string) {
+	if sessionID == "" || s.sessionService == nil {
+		return
+	}
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(config.ADKSessionDeleteTimeoutSeconds)*time.Second)
+	defer cancel()
+	if err := s.sessionService.Delete(delCtx, &session.DeleteRequest{
+		AppName:   AppName,
+		UserID:    userID,
+		SessionID: sessionID,
+	}); err != nil {
+		log.Printf("agent.%s: delete rotated session failed (userID=%s sessionID=%s): %v", caller, redact.UserID(userID), redact.SessionID(sessionID), err)
+	}
 }
 
 func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
@@ -491,7 +572,8 @@ func (s *ADKService) ensureSessionExists(ctx context.Context, userID, sessionID 
 
 // RunQuery executes a conversational turn with the shared ADK Runner and persists the session to Firestore.
 func (s *ADKService) RunQuery(ctx context.Context, userID, msg string) (*SmartQueryResult, error) {
-	sessionID := s.resolveSessionID(ctx, userID)
+	sessionID, release := s.resolveSessionID(ctx, userID)
+	defer release()
 	if err := s.ensureSessionExists(ctx, userID, sessionID); err != nil {
 		return nil, err
 	}
