@@ -3,9 +3,11 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -39,29 +41,78 @@ type LineMessenger interface {
 	ShowLoadingAnimation(ctx context.Context, chatID string, loadingSeconds int) error
 }
 
+// ErrImageTooLarge is returned when downloaded LINE image content exceeds MaxImageContentBytes.
+var ErrImageTooLarge = errors.New("image content exceeds maximum allowed size")
+
 // SDKLineMessenger implements LineMessenger using the official LINE Bot SDK v8.
 type SDKLineMessenger struct {
-	MessagingApi *messaging_api.MessagingApiAPI
-	BlobApi      *messaging_api.MessagingApiBlobAPI
+	MessagingApi  *messaging_api.MessagingApiAPI
+	BlobApi       *messaging_api.MessagingApiBlobAPI
+	MaxImageBytes int64
 }
 
-// NewSDKLineMessenger initializes the official LINE Messaging API and Blob API clients.
+// NewSDKLineMessenger initializes the official LINE Messaging API and Blob API clients
+// with a bounded HTTP client timeout.
 func NewSDKLineMessenger(channelAccessToken string) (*SDKLineMessenger, error) {
-	msgAPI, err := messaging_api.NewMessagingApiAPI(channelAccessToken)
+	httpClient := &http.Client{
+		Timeout: time.Duration(config.LineHTTPTimeoutSeconds) * time.Second,
+	}
+	msgAPI, err := messaging_api.NewMessagingApiAPI(
+		channelAccessToken,
+		messaging_api.WithHTTPClient(httpClient),
+	)
 	if err != nil {
 		return nil, err
 	}
-	blobAPI, err := messaging_api.NewMessagingApiBlobAPI(channelAccessToken)
+	blobAPI, err := messaging_api.NewMessagingApiBlobAPI(
+		channelAccessToken,
+		messaging_api.WithBlobHTTPClient(httpClient),
+	)
 	if err != nil {
 		return nil, err
 	}
 	return &SDKLineMessenger{
-		MessagingApi: msgAPI,
-		BlobApi:      blobAPI,
+		MessagingApi:  msgAPI,
+		BlobApi:       blobAPI,
+		MaxImageBytes: config.MaxImageContentBytes,
 	}, nil
 }
 
-func (m *SDKLineMessenger) ReplyMessages(_ context.Context, replyToken string, msgs []ReplyMessage) error {
+// messagingClient returns a shallow copy of MessagingApi with ctx attached so concurrent
+// requests do not race on the SDK struct's internal ctx field.
+func (m *SDKLineMessenger) messagingClient(ctx context.Context) *messaging_api.MessagingApiAPI {
+	api := *m.MessagingApi
+	if ctx != nil {
+		api.WithContext(ctx)
+	}
+	return &api
+}
+
+// blobClient returns a shallow copy of BlobApi with ctx attached so concurrent
+// requests do not race on the SDK struct's internal ctx field.
+func (m *SDKLineMessenger) blobClient(ctx context.Context) *messaging_api.MessagingApiBlobAPI {
+	api := *m.BlobApi
+	if ctx != nil {
+		api.WithContext(ctx)
+	}
+	return &api
+}
+
+func readLimitedBody(r io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = config.MaxImageContentBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w (limit %d bytes)", ErrImageTooLarge, maxBytes)
+	}
+	return data, nil
+}
+
+func (m *SDKLineMessenger) ReplyMessages(ctx context.Context, replyToken string, msgs []ReplyMessage) error {
 	var sdkMsgs []messaging_api.MessageInterface
 	for _, rm := range msgs {
 		switch rm.Type {
@@ -89,30 +140,30 @@ func (m *SDKLineMessenger) ReplyMessages(_ context.Context, replyToken string, m
 	if len(sdkMsgs) == 0 {
 		return nil
 	}
-	_, err := m.MessagingApi.ReplyMessage(&messaging_api.ReplyMessageRequest{
+	_, err := m.messagingClient(ctx).ReplyMessage(&messaging_api.ReplyMessageRequest{
 		ReplyToken: replyToken,
 		Messages:   sdkMsgs,
 	})
 	return err
 }
 
-func (m *SDKLineMessenger) GetMessageContent(_ context.Context, messageID string) ([]byte, error) {
-	resp, err := m.BlobApi.GetMessageContent(messageID)
+func (m *SDKLineMessenger) GetMessageContent(ctx context.Context, messageID string) ([]byte, error) {
+	resp, err := m.blobClient(ctx).GetMessageContent(messageID)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	return readLimitedBody(resp.Body, m.MaxImageBytes)
 }
 
-func (m *SDKLineMessenger) ShowLoadingAnimation(_ context.Context, chatID string, loadingSeconds int) error {
+func (m *SDKLineMessenger) ShowLoadingAnimation(ctx context.Context, chatID string, loadingSeconds int) error {
 	if chatID == "" {
 		return nil
 	}
 	if loadingSeconds <= 0 {
 		loadingSeconds = config.LoadingAnimationSeconds
 	}
-	_, err := m.MessagingApi.ShowLoadingAnimation(&messaging_api.ShowLoadingAnimationRequest{
+	_, err := m.messagingClient(ctx).ShowLoadingAnimation(&messaging_api.ShowLoadingAnimationRequest{
 		ChatId:         chatID,
 		LoadingSeconds: int32(loadingSeconds),
 	})
@@ -897,6 +948,15 @@ func (h *BotHandler) HandleImageEventWithSet(ctx context.Context, replyToken, us
 
 	imageContent, err := h.Line.GetMessageContent(ctx, messageID)
 	if err != nil {
+		if errors.Is(err, ErrImageTooLarge) {
+			return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
+				{
+					Type:       "text",
+					Text:       "圖片檔案過大（上限 20MB），請壓縮後重新上傳。",
+					QuickReply: flex.GetQuickReplyItems(),
+				},
+			})
+		}
 		return err
 	}
 

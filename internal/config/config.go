@@ -18,6 +18,13 @@ const (
 	StateSweepIntervalSeconds     = 300
 	WebhookAsyncTimeoutSeconds    = 60
 	LoadingAnimationSeconds       = 20
+	LineHTTPTimeoutSeconds        = 15
+	MaxImageContentBytes          = 20 << 20 // 20 MiB
+	MaxImageDimension             = 1600
+	GeminiCallTimeoutSeconds      = 20
+	GeminiTotalBudgetSeconds      = 45
+	GeminiMaxRetries              = 2
+	ShutdownBudgetSeconds         = 9
 	GeminiModelName               = "gemini-3-flash-preview"
 )
 

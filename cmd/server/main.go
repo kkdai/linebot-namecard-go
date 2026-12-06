@@ -46,6 +46,7 @@ type webhookOptions struct {
 	AsyncTimeout  time.Duration
 	SweepInterval time.Duration
 	SweepFunc     func(context.Context)
+	BaseCtx       context.Context
 }
 
 type webhookServer struct {
@@ -56,7 +57,9 @@ type webhookServer struct {
 	sweepInterval time.Duration
 	sweepFunc     func(context.Context)
 
-	bgWG sync.WaitGroup
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
 
 	sweepMu     sync.Mutex
 	sweepCancel context.CancelFunc
@@ -76,6 +79,11 @@ func newWebhookServer(channelSecret string, handler *bot.BotHandler, opts webhoo
 	if sweepFn == nil && handler != nil {
 		sweepFn = handler.SweepExpiredStates
 	}
+	baseCtx := opts.BaseCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	bgCtx, bgCancel := context.WithCancel(baseCtx)
 	return &webhookServer{
 		channelSecret: channelSecret,
 		handler:       handler,
@@ -83,6 +91,15 @@ func newWebhookServer(channelSecret string, handler *bot.BotHandler, opts webhoo
 		asyncTimeout:  asyncTimeout,
 		sweepInterval: sweepInterval,
 		sweepFunc:     sweepFn,
+		bgCtx:         bgCtx,
+		bgCancel:      bgCancel,
+	}
+}
+
+// CancelBackground cancels the root context shared by all async webhook workers.
+func (ws *webhookServer) CancelBackground() {
+	if ws.bgCancel != nil {
+		ws.bgCancel()
 	}
 }
 
@@ -219,7 +236,7 @@ func (ws *webhookServer) Handler() http.Handler {
 				ws.bgWG.Add(1)
 				go func() {
 					defer ws.bgWG.Done()
-					bgCtx, cancel := context.WithTimeout(context.Background(), ws.asyncTimeout)
+					bgCtx, cancel := context.WithTimeout(ws.bgCtx, ws.asyncTimeout)
 					defer cancel()
 					dispatchEvents(bgCtx, ws.handler, events)
 				}()
@@ -235,6 +252,54 @@ func (ws *webhookServer) Handler() http.Handler {
 		}
 	})
 	return mux
+}
+
+type httpShutdowner interface {
+	Shutdown(ctx context.Context) error
+}
+
+// gracefulShutdown stops accepting new HTTP requests, stops the state sweeper, and waits for
+// then cancels in-flight async workers — all within totalBudget (Cloud Run SIGTERM grace < 10s).
+func gracefulShutdown(srv httpShutdowner, ws *webhookServer, totalBudget time.Duration) {
+	if totalBudget <= 0 {
+		totalBudget = time.Duration(config.ShutdownBudgetSeconds) * time.Second
+	}
+	deadline := time.Now().Add(totalBudget)
+	defer ws.CancelBackground()
+
+	// 1. Stop accepting new HTTP requests and drain active handlers (at most half the budget).
+	if srv != nil {
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), totalBudget/2)
+		if err := srv.Shutdown(httpCtx); err != nil {
+			log.Printf("Warning: HTTP server shutdown error: %v", err)
+		}
+		httpCancel()
+	}
+
+	// 2. Stop periodic state sweeper.
+	ws.StopSweeper()
+
+	// 3. Give async workers a grace window to finish cleanly, then cancel and drain within remaining budget.
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		ws.CancelBackground()
+		return
+	}
+
+	grace := remaining * 2 / 3
+	graceCtx, graceCancel := context.WithTimeout(context.Background(), grace)
+	err := ws.WaitBackground(graceCtx)
+	graceCancel()
+	if err == nil {
+		return
+	}
+
+	ws.CancelBackground()
+	drainCtx, drainCancel := context.WithDeadline(context.Background(), deadline)
+	defer drainCancel()
+	if err := ws.WaitBackground(drainCtx); err != nil {
+		log.Printf("Warning: background webhook workers did not finish before shutdown budget: %v", err)
+	}
 }
 
 func newServerMux(channelSecret string, handler *bot.BotHandler) http.Handler {
@@ -303,6 +368,7 @@ func main() {
 		Async:         cfg.WebhookAsync,
 		AsyncTimeout:  time.Duration(config.WebhookAsyncTimeoutSeconds) * time.Second,
 		SweepInterval: time.Duration(config.StateSweepIntervalSeconds) * time.Second,
+		BaseCtx:       ctx,
 	})
 	ws.StartSweeper(ctx)
 
@@ -323,16 +389,6 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
-	_ = srv.Shutdown(shutdownCtx)
-
-	ws.StopSweeper()
-
-	bgShutdownCtx, bgShutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer bgShutdownCancel()
-	if err := ws.WaitBackground(bgShutdownCtx); err != nil {
-		log.Printf("Warning: background webhook workers did not finish before shutdown timeout: %v", err)
-	}
+	gracefulShutdown(srv, ws, time.Duration(config.ShutdownBudgetSeconds)*time.Second)
 	log.Println("Server gracefully stopped.")
 }

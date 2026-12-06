@@ -481,3 +481,114 @@ func TestWebhookServer_WaitBackgroundTimeout(t *testing.T) {
 		t.Fatal("expected WaitBackground to time out while worker is still blocked")
 	}
 }
+
+type stubShutdowner struct {
+	delay time.Duration
+}
+
+func (s *stubShutdowner) Shutdown(ctx context.Context) error {
+	if s.delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(s.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestGracefulShutdown_BudgetAndCancelsAsyncWorkers(t *testing.T) {
+	const secret = "test-channel-secret"
+
+	t.Run("cancels stuck async worker and finishes within total shutdown budget", func(t *testing.T) {
+		started := make(chan struct{})
+		workerCancelled := make(chan struct{})
+
+		line := &stubLineMessenger{imgBytes: makeTestJPEG()}
+		repo := storage.NewStoreRepository(nil, nil, nil, "")
+		stateStore := internalmem.NewUserStateStore(nil)
+		vision := &stubVisionClient{
+			singleHook: func(ctx context.Context) {
+				close(started)
+				<-ctx.Done()
+				close(workerCancelled)
+			},
+		}
+		handler := bot.NewBotHandler(line, repo, stateStore, vision, nil)
+		ws := newWebhookServer(secret, handler, webhookOptions{
+			Async:        true,
+			AsyncTimeout: 30 * time.Second,
+		})
+
+		body := []byte(`{
+			"events": [{
+				"type": "message",
+				"replyToken": "tok-shutdown",
+				"source": {"type": "user", "userId": "user-shutdown"},
+				"message": {"type": "image", "id": "m-shutdown"}
+			}]
+		}`)
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("X-Line-Signature", signWebhookBody(secret, body))
+		rec := httptest.NewRecorder()
+		ws.Handler().ServeHTTP(rec, req)
+
+		<-started
+
+		budget := 180 * time.Millisecond
+		start := time.Now()
+		gracefulShutdown(&stubShutdowner{delay: 10 * time.Millisecond}, ws, budget)
+		elapsed := time.Since(start)
+
+		select {
+		case <-workerCancelled:
+		default:
+			t.Fatal("expected stuck async worker context to be cancelled during gracefulShutdown")
+		}
+		if elapsed > budget+150*time.Millisecond {
+			t.Errorf("expected gracefulShutdown to complete near budget %v, took %v", budget, elapsed)
+		}
+	})
+
+	t.Run("allows fast async worker to complete within grace window", func(t *testing.T) {
+		var finished atomic.Bool
+		line := &stubLineMessenger{imgBytes: makeTestJPEG()}
+		repo := storage.NewStoreRepository(nil, nil, nil, "")
+		stateStore := internalmem.NewUserStateStore(nil)
+		vision := &stubVisionClient{
+			singleHook: func(ctx context.Context) {
+				time.Sleep(20 * time.Millisecond)
+				if ctx.Err() == nil {
+					finished.Store(true)
+				}
+			},
+		}
+		handler := bot.NewBotHandler(line, repo, stateStore, vision, nil)
+		ws := newWebhookServer(secret, handler, webhookOptions{
+			Async:        true,
+			AsyncTimeout: 5 * time.Second,
+		})
+
+		body := []byte(`{
+			"events": [{
+				"type": "message",
+				"replyToken": "tok-fast",
+				"source": {"type": "user", "userId": "user-fast"},
+				"message": {"type": "image", "id": "m-fast"}
+			}]
+		}`)
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("X-Line-Signature", signWebhookBody(secret, body))
+		rec := httptest.NewRecorder()
+		ws.Handler().ServeHTTP(rec, req)
+
+		gracefulShutdown(&stubShutdowner{}, ws, 500*time.Millisecond)
+
+		if !finished.Load() {
+			t.Fatal("expected fast async worker to finish cleanly before cancellation")
+		}
+	})
+}

@@ -3,11 +3,18 @@ package gemini
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	_ "image/png"
 	"log"
+	"math"
+	"net"
+	"net/http"
+	"strings"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -64,12 +71,24 @@ func DoubleSidedNamecardSchema() *genai.Schema {
 	}
 }
 
-// NormalizeToJPEG decodes an image (JPEG/PNG) and re-encodes it as JPEG bytes (matching pil_to_bytes in Python).
+// NormalizeToJPEG ensures the image is encoded as JPEG with its longest edge bounded by
+// config.MaxImageDimension (1600px). Already-small JPEGs are returned as-is without re-encoding.
 func NormalizeToJPEG(raw []byte) ([]byte, error) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("invalid image bytes: %w", err)
+	}
+	if format == "jpeg" && cfg.Width > 0 && cfg.Height > 0 &&
+		cfg.Width <= config.MaxImageDimension && cfg.Height <= config.MaxImageDimension {
+		return raw, nil
+	}
+
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("invalid image bytes: %w", err)
 	}
+	img = resizeIfNeeded(img, config.MaxImageDimension)
+
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
 		return nil, fmt.Errorf("failed to encode JPEG: %w", err)
@@ -77,10 +96,80 @@ func NormalizeToJPEG(raw []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// resizeIfNeeded proportionally downscales img using area averaging when its longest edge exceeds maxDim.
+func resizeIfNeeded(img image.Image, maxDim int) image.Image {
+	b := img.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	if maxDim <= 0 || (srcW <= maxDim && srcH <= maxDim) {
+		return img
+	}
+
+	var dstW, dstH int
+	if srcW >= srcH {
+		dstW = maxDim
+		dstH = int(math.Round(float64(srcH) * float64(maxDim) / float64(srcW)))
+	} else {
+		dstH = maxDim
+		dstW = int(math.Round(float64(srcW) * float64(maxDim) / float64(srcH)))
+	}
+	if dstW < 1 {
+		dstW = 1
+	}
+	if dstH < 1 {
+		dstH = 1
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	for dy := 0; dy < dstH; dy++ {
+		sy0 := b.Min.Y + dy*srcH/dstH
+		sy1 := b.Min.Y + (dy+1)*srcH/dstH
+		if sy1 <= sy0 {
+			sy1 = sy0 + 1
+		}
+		if sy1 > b.Max.Y {
+			sy1 = b.Max.Y
+		}
+		for dx := 0; dx < dstW; dx++ {
+			sx0 := b.Min.X + dx*srcW/dstW
+			sx1 := b.Min.X + (dx+1)*srcW/dstW
+			if sx1 <= sx0 {
+				sx1 = sx0 + 1
+			}
+			if sx1 > b.Max.X {
+				sx1 = b.Max.X
+			}
+			var rSum, gSum, bSum, aSum, count uint64
+			for sy := sy0; sy < sy1; sy++ {
+				for sx := sx0; sx < sx1; sx++ {
+					r, g, bl, a := img.At(sx, sy).RGBA()
+					rSum += uint64(r)
+					gSum += uint64(g)
+					bSum += uint64(bl)
+					aSum += uint64(a)
+					count++
+				}
+			}
+			if count > 0 {
+				dst.SetRGBA(dx, dy, color.RGBA{
+					R: uint8((rSum / count) >> 8),
+					G: uint8((gSum / count) >> 8),
+					B: uint8((bSum / count) >> 8),
+					A: uint8((aSum / count) >> 8),
+				})
+			}
+		}
+	}
+	return dst
+}
+
 // GenAIClient implements VisionClient using Google's official google.golang.org/genai SDK on Vertex AI.
 type GenAIClient struct {
-	Client    *genai.Client
-	ModelName string
+	Client         *genai.Client
+	ModelName      string
+	CallTimeout    time.Duration
+	TotalBudget    time.Duration
+	MaxRetries     int
+	RetryBaseDelay time.Duration
 	// GenerateFunc allows unit tests to intercept the underlying GenerateContent call and inspect parts/config.
 	GenerateFunc func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
 }
@@ -99,9 +188,65 @@ func NewGenAIClient(ctx context.Context, projectID, location string) (*GenAIClie
 		return nil, err
 	}
 	return &GenAIClient{
-		Client:    cli,
-		ModelName: config.GeminiModelName,
+		Client:         cli,
+		ModelName:      config.GeminiModelName,
+		CallTimeout:    time.Duration(config.GeminiCallTimeoutSeconds) * time.Second,
+		TotalBudget:    time.Duration(config.GeminiTotalBudgetSeconds) * time.Second,
+		MaxRetries:     config.GeminiMaxRetries,
+		RetryBaseDelay: 500 * time.Millisecond,
 	}, nil
+}
+
+func (g *GenAIClient) callTimeout() time.Duration {
+	if g.CallTimeout > 0 {
+		return g.CallTimeout
+	}
+	return time.Duration(config.GeminiCallTimeoutSeconds) * time.Second
+}
+
+func (g *GenAIClient) totalBudget() time.Duration {
+	if g.TotalBudget > 0 {
+		return g.TotalBudget
+	}
+	return time.Duration(config.GeminiTotalBudgetSeconds) * time.Second
+}
+
+func (g *GenAIClient) maxRetries() int {
+	if g.MaxRetries > 0 {
+		return g.MaxRetries
+	}
+	return config.GeminiMaxRetries
+}
+
+func (g *GenAIClient) retryBaseDelay() time.Duration {
+	if g.RetryBaseDelay > 0 {
+		return g.RetryBaseDelay
+	}
+	return 500 * time.Millisecond
+}
+
+func isRetryableGeminiError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var apiErr genai.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == http.StatusTooManyRequests || apiErr.Code == http.StatusServiceUnavailable
+	}
+	var apiErrPtr *genai.APIError
+	if errors.As(err, &apiErrPtr) && apiErrPtr != nil {
+		return apiErrPtr.Code == http.StatusTooManyRequests || apiErrPtr.Code == http.StatusServiceUnavailable
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "429") || strings.Contains(lower, "503") ||
+		strings.Contains(lower, "resource_exhausted")
 }
 
 func (g *GenAIClient) generate(ctx context.Context, parts []*genai.Part, schema *genai.Schema) (string, error) {
@@ -126,22 +271,80 @@ func (g *GenAIClient) generate(ctx context.Context, parts []*genai.Part, schema 
 		},
 	}
 
-	var resp *genai.GenerateContentResponse
-	var err error
-	if g.GenerateFunc != nil {
-		resp, err = g.GenerateFunc(ctx, modelName, contents, genCfg)
-	} else {
-		resp, err = g.Client.Models.GenerateContent(ctx, modelName, contents, genCfg)
+	timeout := g.callTimeout()
+	maxRetries := g.maxRetries()
+	baseDelay := g.retryBaseDelay()
+
+	// Overall budget is min(parent ctx deadline, now + totalBudget).
+	overallCtx, overallCancel := context.WithTimeout(ctx, g.totalBudget())
+	defer overallCancel()
+	overallDeadline, _ := overallCtx.Deadline()
+
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if overallCtx.Err() != nil {
+			if lastErr != nil {
+				return "", lastErr
+			}
+			return "", overallCtx.Err()
+		}
+
+		remaining := time.Until(overallDeadline)
+		if remaining <= 0 {
+			if lastErr != nil {
+				return "", lastErr
+			}
+			return "", context.DeadlineExceeded
+		}
+		perCallTimeout := timeout
+		if remaining < perCallTimeout {
+			perCallTimeout = remaining
+		}
+
+		callCtx, cancel := context.WithTimeout(overallCtx, perCallTimeout)
+		var resp *genai.GenerateContentResponse
+		var err error
+		if g.GenerateFunc != nil {
+			resp, err = g.GenerateFunc(callCtx, modelName, contents, genCfg)
+		} else {
+			resp, err = g.Client.Models.GenerateContent(callCtx, modelName, contents, genCfg)
+		}
+		cancel()
+
+		if err == nil {
+			if resp == nil {
+				log.Printf("gemini.generate: empty response from Gemini (model=%s)", modelName)
+				return "", fmt.Errorf("empty response from Gemini")
+			}
+			return resp.Text(), nil
+		}
+
+		lastErr = err
+		log.Printf("gemini.generate: GenerateContent failed (model=%s attempt=%d/%d): %v", modelName, attempt+1, maxRetries+1, err)
+
+		// Do not retry if the overall/parent context is done, error is non-retryable,
+		// or remaining budget is less than half of a single call timeout.
+		if overallCtx.Err() != nil || attempt >= maxRetries || !isRetryableGeminiError(err) {
+			break
+		}
+		if time.Until(overallDeadline) < timeout/2 {
+			break
+		}
+
+		backoff := baseDelay * time.Duration(1<<attempt)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-overallCtx.Done():
+			timer.Stop()
+			return "", lastErr
+		case <-timer.C:
+		}
+		if time.Until(overallDeadline) < timeout/2 {
+			break
+		}
 	}
-	if err != nil {
-		log.Printf("gemini.generate: GenerateContent failed (model=%s): %v", modelName, err)
-		return "", err
-	}
-	if resp == nil {
-		log.Printf("gemini.generate: empty response from Gemini (model=%s)", modelName)
-		return "", fmt.Errorf("empty response from Gemini")
-	}
-	return resp.Text(), nil
+
+	return "", lastErr
 }
 
 // GenerateJSONFromImage extracts structured namecard JSON from a single card image.
