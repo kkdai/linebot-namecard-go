@@ -60,7 +60,7 @@ Real-code replays live in `internal/agent/session_rotation_test.go` (`TestReplay
 
 Sync commit and versions (move these forward only after you have confirmed the models describe the code at the new commit):
 
-**Sync commit:** `89625a3` — the models were confirmed against the **uncommitted #21 fix in worktree `fix/21`** (`resolveSessionID`/`releaseSession`/`deleteRotatedSession`); `sync-check.sh` will report "changed" until that fix is committed. After it is committed, re-run `./tla/run.sh`, diff the fix commit against the model once more, then move this to that commit.
+**Sync commit:** `7507a86` (the #21 fix; `agent.go` blob and `config.go` checked against `tla/SessionLifecycle.tla` `current`, identical to what was modelled before it was committed)
 **ADK version modelled:** `v1.9.0`
 
 | Code | Model |
