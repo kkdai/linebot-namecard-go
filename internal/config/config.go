@@ -7,25 +7,28 @@ import (
 )
 
 const (
-	NamecardPath                  = "namecard"
-	FirestoreNamecardCollection   = "namecards"
-	FirestoreUserStateCollection  = "user_states"
-	FirestoreADKSessionCollection = "adk_sessions"
-	FirestoreADKMemoryCollection  = "adk_memories"
+	NamecardPath                   = "namecard"
+	FirestoreNamecardCollection    = "namecards"
+	FirestoreUserStateCollection   = "user_states"
+	FirestoreADKSessionCollection  = "adk_sessions"
+	FirestoreADKMemoryCollection   = "adk_memories"
 	PendingBacksideTimeoutSeconds  = 300
 	InteractiveStateTimeoutSeconds = 600
 	ImageSetPairTimeoutSeconds     = 5
-	StateSweepIntervalSeconds     = 300
-	WebhookAsyncTimeoutSeconds    = 60
-	LoadingAnimationSeconds       = 20
-	LineHTTPTimeoutSeconds        = 15
-	MaxImageContentBytes          = 20 << 20 // 20 MiB
-	MaxImageDimension             = 1600
-	GeminiCallTimeoutSeconds      = 20
-	GeminiTotalBudgetSeconds      = 45
-	GeminiMaxRetries              = 2
-	ShutdownBudgetSeconds         = 9
-	GeminiModelName               = "gemini-3-flash-preview"
+	StateSweepIntervalSeconds      = 300
+	WebhookAsyncTimeoutSeconds     = 60
+	LoadingAnimationSeconds        = 20
+	LineHTTPTimeoutSeconds         = 15
+	MaxImageContentBytes           = 20 << 20 // 20 MiB
+	MaxImageDimension              = 1600
+	GeminiCallTimeoutSeconds       = 20
+	GeminiTotalBudgetSeconds       = 45
+	GeminiMaxRetries               = 2
+	ShutdownBudgetSeconds          = 9
+	ADKSessionIdleTimeoutSeconds   = 1800
+	ADKSessionMaxEvents            = 40
+	ADKSessionMaxPayloadBytes      = 256 * 1024
+	GeminiModelName                = "gemini-3-flash-preview"
 )
 
 const ImagePrompt = `
@@ -69,16 +72,16 @@ var FieldLabels = map[string]string{
 
 // Config holds all runtime configuration loaded from environment variables.
 type Config struct {
-	ChannelSecret          string
-	ChannelAccessToken     string
-	ProjectID              string
-	Location               string
-	FirebaseURL            string
-	FirebaseStorageBucket  string
-	FirestoreDatabaseID    string
-	CredentialsJSON        string
-	Port                   string
-	WebhookAsync           bool
+	ChannelSecret         string
+	ChannelAccessToken    string
+	ProjectID             string
+	Location              string
+	FirebaseURL           string
+	FirebaseStorageBucket string
+	FirestoreDatabaseID   string
+	CredentialsJSON       string
+	Port                  string
+	WebhookAsync          bool
 }
 
 // Load reads environment variables and validates required settings.

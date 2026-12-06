@@ -249,20 +249,176 @@ type persistedSessionDoc struct {
 	UpdatedAt time.Time        `json:"updated_at"`
 }
 
+type sessionLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // FirestoreSessionService implements ADK's session.Service using a shared in-memory session service
 // synchronized with Cloud Firestore so conversation sessions and state survive restarts and scale across instances.
+// Operations are synchronized per session key with reference-counted locks so Firestore I/O for one user
+// never blocks other users and idle lock entries are cleaned up automatically.
 type FirestoreSessionService struct {
-	mu       sync.Mutex
-	inMemory session.Service
-	store    DocumentStore
+	locksMu      sync.Mutex
+	sessionLocks map[string]*sessionLockEntry
+
+	inMemory        session.Service
+	store           DocumentStore
+	MaxEvents       int
+	MaxPayloadBytes int
 }
 
 // NewFirestoreSessionService creates a shared ADK session.Service backed by in-memory state + Firestore.
 func NewFirestoreSessionService(store DocumentStore) *FirestoreSessionService {
 	return &FirestoreSessionService{
-		inMemory: session.InMemoryService(),
-		store:    store,
+		sessionLocks:    make(map[string]*sessionLockEntry),
+		inMemory:        session.InMemoryService(),
+		store:           store,
+		MaxEvents:       config.ADKSessionMaxEvents,
+		MaxPayloadBytes: config.ADKSessionMaxPayloadBytes,
 	}
+}
+
+func (s *FirestoreSessionService) lockSession(appName, userID, sessionID string) func() {
+	key := sessionDocKey(appName, userID, sessionID)
+	s.locksMu.Lock()
+	if s.sessionLocks == nil {
+		s.sessionLocks = make(map[string]*sessionLockEntry)
+	}
+	entry, ok := s.sessionLocks[key]
+	if !ok {
+		entry = &sessionLockEntry{}
+		s.sessionLocks[key] = entry
+	}
+	entry.refs++
+	s.locksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.locksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.sessionLocks[key] == entry {
+			delete(s.sessionLocks, key)
+		}
+		s.locksMu.Unlock()
+	}
+}
+
+func (s *FirestoreSessionService) maxEvents() int {
+	if s.MaxEvents > 0 {
+		return s.MaxEvents
+	}
+	return config.ADKSessionMaxEvents
+}
+
+func (s *FirestoreSessionService) maxPayloadBytes() int {
+	if s.MaxPayloadBytes > 0 {
+		return s.MaxPayloadBytes
+	}
+	return config.ADKSessionMaxPayloadBytes
+}
+
+func eventHasFunctionCall(ev *session.Event) bool {
+	if ev == nil || ev.Content == nil {
+		return false
+	}
+	for _, p := range ev.Content.Parts {
+		if p != nil && p.FunctionCall != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func eventHasFunctionResponse(ev *session.Event) bool {
+	if ev == nil || ev.Content == nil {
+		return false
+	}
+	for _, p := range ev.Content.Parts {
+		if p != nil && p.FunctionResponse != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// groupAtomicEvents groups events into atomic units so that events sharing a non-empty
+// InvocationID or forming a function_call -> function_response pair are never split.
+func groupAtomicEvents(events []*session.Event) [][]*session.Event {
+	var groups [][]*session.Event
+	for _, ev := range events {
+		if ev == nil {
+			continue
+		}
+		if len(groups) == 0 {
+			groups = append(groups, []*session.Event{ev})
+			continue
+		}
+		lastGroup := groups[len(groups)-1]
+		prev := lastGroup[len(lastGroup)-1]
+
+		sameInvocation := ev.InvocationID != "" && ev.InvocationID == prev.InvocationID
+		if sameInvocation || eventHasFunctionResponse(ev) || eventHasFunctionCall(prev) {
+			groups[len(groups)-1] = append(lastGroup, ev)
+		} else {
+			groups = append(groups, []*session.Event{ev})
+		}
+	}
+	return groups
+}
+
+func flattenEventGroups(groups [][]*session.Event) []*session.Event {
+	total := 0
+	for _, g := range groups {
+		total += len(g)
+	}
+	if total == 0 {
+		return nil
+	}
+	out := make([]*session.Event, 0, total)
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	return out
+}
+
+func marshalBoundedSessionDoc(doc persistedSessionDoc, maxEvents, maxPayloadBytes int) ([]byte, error) {
+	groups := groupAtomicEvents(doc.Events)
+
+	total := 0
+	for _, g := range groups {
+		total += len(g)
+	}
+	for total > maxEvents && len(groups) > 1 {
+		total -= len(groups[0])
+		groups = groups[1:]
+	}
+
+	doc.Events = flattenEventGroups(groups)
+	rawBytes, err := json.Marshal(doc)
+	if err != nil {
+		return nil, err
+	}
+
+	for len(rawBytes) > maxPayloadBytes && len(groups) > 1 {
+		groups = groups[1:]
+		doc.Events = flattenEventGroups(groups)
+		rawBytes, err = json.Marshal(doc)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(rawBytes) > maxPayloadBytes && len(doc.Events) > 0 {
+		doc.Events = nil
+		rawBytes, err = json.Marshal(doc)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return rawBytes, nil
 }
 
 func sessionDocKey(appName, userID, sessionID string) string {
@@ -293,7 +449,7 @@ func (s *FirestoreSessionService) persistSession(ctx context.Context, sess sessi
 		Events:    events,
 		UpdatedAt: time.Now().UTC(),
 	}
-	rawBytes, err := json.Marshal(doc)
+	rawBytes, err := marshalBoundedSessionDoc(doc, s.maxEvents(), s.maxPayloadBytes())
 	if err != nil {
 		log.Printf("memory.FirestoreSessionService.persistSession: marshal failed (userID=%s sessionID=%s): %v", sess.UserID(), sess.ID(), err)
 		return
@@ -355,20 +511,31 @@ func (s *FirestoreSessionService) hydrateFromFirestoreIfNeeded(ctx context.Conte
 }
 
 func (s *FirestoreSessionService) Create(ctx context.Context, req *session.CreateRequest) (*session.CreateResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if req.SessionID != "" {
+		unlock := s.lockSession(req.AppName, req.UserID, req.SessionID)
+		defer unlock()
+
+		resp, err := s.inMemory.Create(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		s.persistSession(ctx, resp.Session)
+		return resp, nil
+	}
 
 	resp, err := s.inMemory.Create(ctx, req)
 	if err != nil {
 		return nil, err
 	}
+	unlock := s.lockSession(resp.Session.AppName(), resp.Session.UserID(), resp.Session.ID())
+	defer unlock()
 	s.persistSession(ctx, resp.Session)
 	return resp, nil
 }
 
 func (s *FirestoreSessionService) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockSession(req.AppName, req.UserID, req.SessionID)
+	defer unlock()
 
 	resp, err := s.inMemory.Get(ctx, req)
 	if err == nil {
@@ -380,14 +547,12 @@ func (s *FirestoreSessionService) Get(ctx context.Context, req *session.GetReque
 }
 
 func (s *FirestoreSessionService) List(ctx context.Context, req *session.ListRequest) (*session.ListResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.inMemory.List(ctx, req)
 }
 
 func (s *FirestoreSessionService) Delete(ctx context.Context, req *session.DeleteRequest) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockSession(req.AppName, req.UserID, req.SessionID)
+	defer unlock()
 
 	err := s.inMemory.Delete(ctx, req)
 	if s.store != nil {
@@ -400,8 +565,8 @@ func (s *FirestoreSessionService) Delete(ctx context.Context, req *session.Delet
 }
 
 func (s *FirestoreSessionService) AppendEvent(ctx context.Context, sess session.Session, ev *session.Event) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockSession(sess.AppName(), sess.UserID(), sess.ID())
+	defer unlock()
 
 	if err := s.inMemory.AppendEvent(ctx, sess, ev); err != nil {
 		return err

@@ -4,9 +4,14 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"google.golang.org/adk/memory"
 	"google.golang.org/adk/model"
+	"google.golang.org/adk/session"
 	"google.golang.org/genai"
 
 	"github.com/kkdai/linebot-namecard-go/internal/config"
@@ -478,5 +483,305 @@ func TestADKService_UpdateToolsValidationAndFailure(t *testing.T) {
 				t.Errorf("stateStore pending state = %v, want %v", hasPending, tt.wantPendingSet)
 			}
 		})
+	}
+}
+
+type spyMemoryService struct {
+	mu       sync.Mutex
+	addCalls int
+}
+
+func (s *spyMemoryService) AddSessionToMemory(_ context.Context, _ session.Session) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addCalls++
+	return nil
+}
+
+func (s *spyMemoryService) SearchMemory(_ context.Context, _ *memory.SearchRequest) (*memory.SearchResponse, error) {
+	return &memory.SearchResponse{}, nil
+}
+
+type historyRecordingModel struct {
+	mu           sync.Mutex
+	contentLens  []int
+}
+
+func (m *historyRecordingModel) Name() string { return "mock-history-model" }
+
+func (m *historyRecordingModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		m.mu.Lock()
+		m.contentLens = append(m.contentLens, len(req.Contents))
+		m.mu.Unlock()
+
+		yield(&model.LLMResponse{
+			Content: genai.NewContentFromText("收到", genai.RoleModel),
+		}, nil)
+	}
+}
+
+type fakeSessionDocStore struct {
+	mu   sync.Mutex
+	docs map[string]map[string]map[string]any
+}
+
+func newFakeSessionDocStore() *fakeSessionDocStore {
+	return &fakeSessionDocStore{
+		docs: make(map[string]map[string]map[string]any),
+	}
+}
+
+func (f *fakeSessionDocStore) SaveDoc(_ context.Context, collection, docID string, data map[string]any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.docs[collection] == nil {
+		f.docs[collection] = make(map[string]map[string]any)
+	}
+	f.docs[collection][docID] = data
+	return nil
+}
+
+func (f *fakeSessionDocStore) LoadDoc(_ context.Context, collection, docID string) (map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.docs[collection] == nil {
+		return nil, nil
+	}
+	return f.docs[collection][docID], nil
+}
+
+func (f *fakeSessionDocStore) DeleteDoc(_ context.Context, collection, docID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.docs[collection] != nil {
+		delete(f.docs[collection], docID)
+	}
+	return nil
+}
+
+func (f *fakeSessionDocStore) ListDocs(_ context.Context, collection string) (map[string]map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]map[string]any, len(f.docs[collection]))
+	for k, v := range f.docs[collection] {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func TestADKService_SessionRotationAndNoMemoryWrite(t *testing.T) {
+	ctx := context.Background()
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	memSpy := &spyMemoryService{}
+	recModel := &historyRecordingModel{}
+	docStore := newFakeSessionDocStore()
+	sessionSvc := internalmem.NewFirestoreSessionService(docStore)
+
+	svc, err := NewADKService(ctx, "test-project", "global", repo,
+		internalmem.NewUserStateStore(nil),
+		sessionSvc,
+		memSpy,
+		recModel,
+	)
+	if err != nil {
+		t.Fatalf("NewADKService failed: %v", err)
+	}
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	svc.NowFunc = func() time.Time { return now }
+	svc.SessionIdleTimeout = 30 * time.Minute
+	svc.SessionMaxEvents = 4 // 2 turns = 4 events (user + model each)
+
+	// Turn 1: fresh session -> 1 content
+	if _, err := svc.RunQuery(ctx, "user-rot", "第一句"); err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	sess1ID := svc.activeSessions["user-rot"].sessionID
+	if sess1ID == "" {
+		t.Fatalf("expected active session ID after turn 1")
+	}
+
+	// Turn 2 (1 min later): reuses session -> 3 contents (turn1 user, turn1 model, turn2 user)
+	now = now.Add(1 * time.Minute)
+	if _, err := svc.RunQuery(ctx, "user-rot", "第二句"); err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if got := svc.activeSessions["user-rot"].sessionID; got != sess1ID {
+		t.Fatalf("expected turn 2 to reuse session %q, got %q", sess1ID, got)
+	}
+
+	// Turn 3 (1 min later): previous session now has 4 events (>= SessionMaxEvents) -> rotates -> 1 content
+	now = now.Add(1 * time.Minute)
+	if _, err := svc.RunQuery(ctx, "user-rot", "第三句"); err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+	sess2ID := svc.activeSessions["user-rot"].sessionID
+	if sess2ID == sess1ID {
+		t.Fatalf("expected turn 3 to rotate away from %q", sess1ID)
+	}
+	// Verify old session sess1ID was deleted from both inMemory and DocumentStore
+	if _, err := sessionSvc.Get(ctx, &session.GetRequest{
+		AppName:   AppName,
+		UserID:    "user-rot",
+		SessionID: sess1ID,
+	}); err == nil {
+		t.Errorf("expected rotated-out session %q to be deleted from inMemory", sess1ID)
+	}
+	if docs, _ := docStore.ListDocs(ctx, config.FirestoreADKSessionCollection); len(docs) != 1 {
+		t.Errorf("expected only 1 active session doc in DocumentStore after max-events rotation, got %d (%v)", len(docs), docs)
+	}
+
+	// Turn 4 (31 min later, >= SessionIdleTimeout): rotates -> 1 content
+	now = now.Add(31 * time.Minute)
+	if _, err := svc.RunQuery(ctx, "user-rot", "第四句"); err != nil {
+		t.Fatalf("turn 4 failed: %v", err)
+	}
+	sess3ID := svc.activeSessions["user-rot"].sessionID
+	if sess3ID == sess2ID {
+		t.Fatalf("expected turn 4 to rotate away from %q", sess2ID)
+	}
+	// Verify old session sess2ID was deleted from both inMemory and DocumentStore
+	if _, err := sessionSvc.Get(ctx, &session.GetRequest{
+		AppName:   AppName,
+		UserID:    "user-rot",
+		SessionID: sess2ID,
+	}); err == nil {
+		t.Errorf("expected idle-rotated session %q to be deleted from inMemory", sess2ID)
+	}
+	if docs, _ := docStore.ListDocs(ctx, config.FirestoreADKSessionCollection); len(docs) != 1 {
+		t.Errorf("expected only 1 active session doc in DocumentStore after idle rotation, got %d (%v)", len(docs), docs)
+	}
+
+	wantLens := []int{1, 3, 1, 1}
+	if len(recModel.contentLens) != len(wantLens) {
+		t.Fatalf("expected %d model calls, got %v", len(wantLens), recModel.contentLens)
+	}
+	for i, want := range wantLens {
+		if recModel.contentLens[i] != want {
+			t.Errorf("turn %d: model saw %d contents, want %d (all: %v)", i+1, recModel.contentLens[i], want, recModel.contentLens)
+		}
+	}
+
+	if memSpy.addCalls != 0 {
+		t.Errorf("expected AddSessionToMemory to be disabled (0 calls), got %d", memSpy.addCalls)
+	}
+}
+
+// concurrentDisplayModel handles two concurrent RunQuery calls for the same user,
+// synchronizing both calls after display_namecard so any shared per-user state would race/contaminate.
+type concurrentDisplayModel struct {
+	barrier chan struct{}
+	arrived sync.WaitGroup
+}
+
+func (m *concurrentDisplayModel) Name() string { return "mock-concurrent-display" }
+
+func (m *concurrentDisplayModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		var queryText string
+		hasDisplayResponse := false
+		for _, c := range req.Contents {
+			for _, p := range c.Parts {
+				if p == nil {
+					continue
+				}
+				if p.FunctionResponse != nil && p.FunctionResponse.Name == "display_namecard" {
+					hasDisplayResponse = true
+				}
+				if c.Role == genai.RoleUser && p.Text != "" {
+					queryText = p.Text
+				}
+			}
+		}
+
+		cardID := "card-A"
+		if strings.Contains(queryText, "find-B") {
+			cardID = "card-B"
+		}
+
+		if !hasDisplayResponse {
+			yield(&model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						genai.NewPartFromFunctionCall("display_namecard", map[string]any{
+							"card_id": cardID,
+						}),
+					},
+				},
+			}, nil)
+			return
+		}
+
+		// Both goroutines wait here AFTER display_namecard has recorded their cardID
+		m.arrived.Done()
+		<-m.barrier
+
+		yield(&model.LLMResponse{
+			Content: genai.NewContentFromText("done:"+cardID, genai.RoleModel),
+		}, nil)
+	}
+}
+
+func TestADKService_ConcurrentSameUserRunQueryIsolatedFoundCards(t *testing.T) {
+	ctx := context.Background()
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	m := &concurrentDisplayModel{barrier: make(chan struct{})}
+	m.arrived.Add(2)
+
+	svc, err := NewADKService(ctx, "test-project", "global", repo,
+		internalmem.NewUserStateStore(nil),
+		internalmem.NewFirestoreSessionService(nil),
+		nil,
+		m,
+	)
+	if err != nil {
+		t.Fatalf("NewADKService failed: %v", err)
+	}
+
+	type queryOut struct {
+		res *SmartQueryResult
+		err error
+	}
+	outA := make(chan queryOut, 1)
+	outB := make(chan queryOut, 1)
+
+	go func() {
+		res, err := svc.RunQuery(ctx, "same-user", "find-A")
+		outA <- queryOut{res, err}
+	}()
+	go func() {
+		res, err := svc.RunQuery(ctx, "same-user", "find-B")
+		outB <- queryOut{res, err}
+	}()
+
+	// Wait until both concurrent calls have executed display_namecard
+	waitDone := make(chan struct{})
+	go func() {
+		m.arrived.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		close(m.barrier)
+	case <-time.After(3 * time.Second):
+		close(m.barrier)
+		t.Fatal("timed out waiting for both concurrent RunQuery calls to reach barrier")
+	}
+
+	a := <-outA
+	b := <-outB
+	if a.err != nil {
+		t.Fatalf("RunQuery A failed: %v", a.err)
+	}
+	if b.err != nil {
+		t.Fatalf("RunQuery B failed: %v", b.err)
+	}
+	if len(a.res.FoundCardIDs) != 1 || a.res.FoundCardIDs[0] != "card-A" {
+		t.Errorf("RunQuery A FoundCardIDs = %v, want [card-A]", a.res.FoundCardIDs)
+	}
+	if len(b.res.FoundCardIDs) != 1 || b.res.FoundCardIDs[0] != "card-B" {
+		t.Errorf("RunQuery B FoundCardIDs = %v, want [card-B]", b.res.FoundCardIDs)
 	}
 }

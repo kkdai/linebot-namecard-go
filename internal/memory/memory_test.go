@@ -2,8 +2,12 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/adk/session"
 	"google.golang.org/genai"
@@ -248,5 +252,226 @@ func TestFirestoreSessionService_PersistenceAndHydration(t *testing.T) {
 	}
 	if getResp.Session.Events().Len() != 1 {
 		t.Errorf("expected 1 hydrated event, got %d", getResp.Session.Events().Len())
+	}
+}
+
+func TestFirestoreSessionService_BoundedPersistenceAndAtomicFunctionPairs(t *testing.T) {
+	ctx := context.Background()
+	backing := newFakeDocStore()
+
+	svc := NewFirestoreSessionService(backing)
+	svc.MaxEvents = 8
+	svc.MaxPayloadBytes = 4096
+
+	createResp, err := svc.Create(ctx, &session.CreateRequest{
+		AppName:   "namecard_bot_app",
+		UserID:    "user-long",
+		SessionID: "sess-long",
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	docID := sessionDocKey("namecard_bot_app", "user-long", "sess-long")
+
+	// Append 10 turns, each with 4 events: user -> function_call -> function_response -> model text
+	for i := 0; i < 10; i++ {
+		invID := fmt.Sprintf("inv-%d", i)
+		turnEvents := []*session.Event{
+			{
+				InvocationID: invID,
+				Author:       "user",
+				LLMResponse: session.NewEventWithContext(ctx, invID).LLMResponse,
+			},
+			session.NewEventWithContext(ctx, invID),
+			session.NewEventWithContext(ctx, invID),
+			session.NewEventWithContext(ctx, invID),
+		}
+		turnEvents[0].Content = genai.NewContentFromText(fmt.Sprintf("查詢第 %d 次", i), genai.RoleUser)
+		turnEvents[1].Author = "namecard_agent"
+		turnEvents[1].Content = &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{
+				genai.NewPartFromFunctionCall("search_namecards", map[string]any{"query": fmt.Sprintf("q-%d", i)}),
+			},
+		}
+		turnEvents[2].Author = "namecard_agent"
+		turnEvents[2].Content = &genai.Content{
+			Role: genai.RoleUser,
+			Parts: []*genai.Part{
+				genai.NewPartFromFunctionResponse("search_namecards", map[string]any{
+					"result": strings.Repeat("名片資料內容", 40),
+					"turn":   i,
+				}),
+			},
+		}
+		turnEvents[3].Author = "namecard_agent"
+		turnEvents[3].Content = genai.NewContentFromText(fmt.Sprintf("回覆第 %d 次", i), genai.RoleModel)
+
+		for _, ev := range turnEvents {
+			if err := svc.AppendEvent(ctx, createResp.Session, ev); err != nil {
+				t.Fatalf("AppendEvent turn %d failed: %v", i, err)
+			}
+		}
+
+		// Verify persisted payload never exceeds MaxPayloadBytes
+		rawDoc, _ := backing.LoadDoc(ctx, config.FirestoreADKSessionCollection, docID)
+		payloadJSON, _ := rawDoc["payload_json"].(string)
+		if len(payloadJSON) > svc.MaxPayloadBytes {
+			t.Fatalf("turn %d: payload_json size %d exceeds cap %d", i, len(payloadJSON), svc.MaxPayloadBytes)
+		}
+	}
+
+	// Hydrate on a fresh cold-start service and verify event count & unbroken function_call/response pairs
+	svcCold := NewFirestoreSessionService(backing)
+	gotResp, err := svcCold.Get(ctx, &session.GetRequest{
+		AppName:   "namecard_bot_app",
+		UserID:    "user-long",
+		SessionID: "sess-long",
+	})
+	if err != nil {
+		t.Fatalf("cold start Get failed: %v", err)
+	}
+
+	var hydrated []*session.Event
+	for ev := range gotResp.Session.Events().All() {
+		hydrated = append(hydrated, ev)
+	}
+	if len(hydrated) == 0 || len(hydrated) > svc.MaxEvents {
+		t.Fatalf("expected 1..%d hydrated events, got %d", svc.MaxEvents, len(hydrated))
+	}
+	if eventHasFunctionResponse(hydrated[0]) {
+		t.Fatalf("hydrated history must not start with orphaned function_response")
+	}
+	for i, ev := range hydrated {
+		if eventHasFunctionCall(ev) {
+			if i+1 >= len(hydrated) || !eventHasFunctionResponse(hydrated[i+1]) {
+				t.Fatalf("function_call at index %d was split from its function_response (len=%d)", i, len(hydrated))
+			}
+		}
+		if eventHasFunctionResponse(ev) {
+			if i == 0 || !eventHasFunctionCall(hydrated[i-1]) {
+				t.Fatalf("function_response at index %d has no preceding function_call", i)
+			}
+		}
+	}
+
+	// Also verify empty InvocationID still keeps function_call/response paired when trimming
+	untaggedDoc := persistedSessionDoc{
+		AppName:   "namecard_bot_app",
+		UserID:    "u",
+		SessionID: "s",
+		Events: []*session.Event{
+			{Content: genai.NewContentFromText("old user msg", genai.RoleUser)},
+			{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{genai.NewPartFromFunctionCall("fn1", map[string]any{})}}},
+			{Content: &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromFunctionResponse("fn1", map[string]any{"ok": true})}}},
+			{Content: genai.NewContentFromText("recent reply", genai.RoleModel)},
+		},
+	}
+	// Cap at 2 events: dropping [old user msg] leaves 3 (>2), dropping [fn1 call + fn1 resp] together leaves [recent reply] (1 event), never an orphan!
+	raw, err := marshalBoundedSessionDoc(untaggedDoc, 2, 1024*1024)
+	if err != nil {
+		t.Fatalf("marshalBoundedSessionDoc failed: %v", err)
+	}
+	var decoded persistedSessionDoc
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if len(decoded.Events) != 1 || eventHasFunctionCall(decoded.Events[0]) || eventHasFunctionResponse(decoded.Events[0]) {
+		t.Errorf("expected orphaned call/response to never appear after trim, got %d events", len(decoded.Events))
+	}
+}
+
+type blockingDocStore struct {
+	*fakeDocStore
+	blockDocSubstr string
+	slowStarted    chan struct{}
+	releaseSlow    chan struct{}
+	once           sync.Once
+}
+
+func (b *blockingDocStore) SaveDoc(ctx context.Context, collection, docID string, data map[string]any) error {
+	if strings.Contains(docID, b.blockDocSubstr) {
+		b.once.Do(func() {
+			close(b.slowStarted)
+		})
+		<-b.releaseSlow
+	}
+	return b.fakeDocStore.SaveDoc(ctx, collection, docID, data)
+}
+
+func TestFirestoreSessionService_PerSessionLockingNoCrossUserBlocking(t *testing.T) {
+	ctx := context.Background()
+	store := &blockingDocStore{
+		fakeDocStore:   newFakeDocStore(),
+		blockDocSubstr: "user-slow",
+		slowStarted:    make(chan struct{}),
+		releaseSlow:    make(chan struct{}),
+	}
+	svc := NewFirestoreSessionService(store)
+
+	slowDone := make(chan error, 1)
+	go func() {
+		_, err := svc.Create(ctx, &session.CreateRequest{
+			AppName:   "namecard_bot_app",
+			UserID:    "user-slow",
+			SessionID: "sess-slow",
+		})
+		slowDone <- err
+	}()
+
+	// Wait until user-slow is blocked inside SaveDoc
+	select {
+	case <-store.slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for user-slow to enter SaveDoc")
+	}
+
+	// While user-slow is blocked in Firestore I/O, user-fast must complete without blocking
+	fastDone := make(chan error, 1)
+	go func() {
+		resp, err := svc.Create(ctx, &session.CreateRequest{
+			AppName:   "namecard_bot_app",
+			UserID:    "user-fast",
+			SessionID: "sess-fast",
+		})
+		if err != nil {
+			fastDone <- err
+			return
+		}
+		ev := session.NewEventWithContext(ctx, "inv-fast")
+		ev.Author = "user"
+		ev.Content = genai.NewContentFromText("hello", genai.RoleUser)
+		fastDone <- svc.AppendEvent(ctx, resp.Session, ev)
+	}()
+
+	select {
+	case err := <-fastDone:
+		if err != nil {
+			t.Fatalf("user-fast failed while user-slow was blocked: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(store.releaseSlow)
+		t.Fatal("user-fast was blocked by user-slow's Firestore I/O (global lock regression)")
+	}
+
+	close(store.releaseSlow)
+	if err := <-slowDone; err != nil {
+		t.Fatalf("user-slow failed after release: %v", err)
+	}
+
+	// Verify sessionLocks entries are cleaned up once no operations are in flight
+	if err := svc.Delete(ctx, &session.DeleteRequest{
+		AppName:   "namecard_bot_app",
+		UserID:    "user-slow",
+		SessionID: "sess-slow",
+	}); err != nil {
+		t.Fatalf("Delete user-slow failed: %v", err)
+	}
+	svc.locksMu.Lock()
+	remainingLocks := len(svc.sessionLocks)
+	svc.locksMu.Unlock()
+	if remainingLocks != 0 {
+		t.Errorf("expected sessionLocks map to be empty when idle, got %d entries", remainingLocks)
 	}
 }

@@ -3,10 +3,12 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	adkagent "google.golang.org/adk/agent"
@@ -99,8 +101,40 @@ type SmartQueryEngine interface {
 	RunQuery(ctx context.Context, userID, msg string) (*SmartQueryResult, error)
 }
 
+type foundCardsCollectorKey struct{}
+
+type foundCardsCollector struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (c *foundCardsCollector) add(cardID string) {
+	if c == nil || cardID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !slices.Contains(c.ids, cardID) {
+		c.ids = append(c.ids, cardID)
+	}
+}
+
+func (c *foundCardsCollector) snapshot() []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.ids)
+}
+
+type activeSessionState struct {
+	sessionID  string
+	lastActive time.Time
+}
+
 // ADKService manages the shared ADK Runner, shared Firestore SessionService, shared Firestore MemoryService,
-// and the 5 namecard FunctionTools.
+// and the namecard FunctionTools.
 type ADKService struct {
 	repo           storage.CardRepository
 	stateStore     *internalmem.UserStateStore
@@ -109,8 +143,12 @@ type ADKService struct {
 	llmModel       model.LLM
 	runner         *runner.Runner
 
-	turnMu       sync.Mutex
-	turnFoundIDs map[string][]string
+	sessionMu          sync.Mutex
+	activeSessions     map[string]activeSessionState
+	sessionSeq         uint64
+	SessionIdleTimeout time.Duration
+	SessionMaxEvents   int
+	NowFunc            func() time.Time
 }
 
 // NewADKService initializes the shared ADK Agent and Runner backed by the shared Firestore SessionService and MemoryService.
@@ -148,12 +186,14 @@ func NewADKService(
 	}
 
 	svc := &ADKService{
-		repo:           repo,
-		stateStore:     stateStore,
-		sessionService: sessionSvc,
-		memoryService:  memorySvc,
-		llmModel:       llm,
-		turnFoundIDs:   make(map[string][]string),
+		repo:               repo,
+		stateStore:         stateStore,
+		sessionService:     sessionSvc,
+		memoryService:      memorySvc,
+		llmModel:           llm,
+		activeSessions:     make(map[string]activeSessionState),
+		SessionIdleTimeout: time.Duration(config.ADKSessionIdleTimeoutSeconds) * time.Second,
+		SessionMaxEvents:   config.ADKSessionMaxEvents,
 	}
 
 	tools, err := svc.buildSharedTools()
@@ -189,26 +229,83 @@ func NewADKService(
 	return svc, nil
 }
 
-func (s *ADKService) recordFoundCard(userID, cardID string) {
-	s.turnMu.Lock()
-	defer s.turnMu.Unlock()
-	if !slices.Contains(s.turnFoundIDs[userID], cardID) {
-		s.turnFoundIDs[userID] = append(s.turnFoundIDs[userID], cardID)
+func (s *ADKService) now() time.Time {
+	if s.NowFunc != nil {
+		return s.NowFunc()
 	}
+	return time.Now()
 }
 
-func (s *ADKService) resetFoundCards(userID string) {
-	s.turnMu.Lock()
-	defer s.turnMu.Unlock()
-	s.turnFoundIDs[userID] = nil
-}
+func (s *ADKService) resolveSessionID(ctx context.Context, userID string) string {
+	now := s.now()
+	idleTimeout := s.SessionIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = time.Duration(config.ADKSessionIdleTimeoutSeconds) * time.Second
+	}
+	maxEvents := s.SessionMaxEvents
+	if maxEvents <= 0 {
+		maxEvents = config.ADKSessionMaxEvents
+	}
 
-func (s *ADKService) consumeFoundCards(userID string) []string {
-	s.turnMu.Lock()
-	defer s.turnMu.Unlock()
-	ids := slices.Clone(s.turnFoundIDs[userID])
-	delete(s.turnFoundIDs, userID)
-	return ids
+	s.sessionMu.Lock()
+	state, exists := s.activeSessions[userID]
+	s.sessionMu.Unlock()
+
+	needRotate := !exists || state.sessionID == "" || now.Sub(state.lastActive) >= idleTimeout
+	if !needRotate {
+		if resp, err := s.sessionService.Get(ctx, &session.GetRequest{
+			AppName:   AppName,
+			UserID:    userID,
+			SessionID: state.sessionID,
+		}); err == nil && resp != nil && resp.Session != nil {
+			if resp.Session.Events() != nil && resp.Session.Events().Len() >= maxEvents {
+				needRotate = true
+			}
+		}
+	}
+
+	var oldSessionID string
+	var resolvedID string
+
+	s.sessionMu.Lock()
+	current := s.activeSessions[userID]
+	if needRotate {
+		if current.sessionID != "" && current.sessionID != state.sessionID && now.Sub(current.lastActive) < idleTimeout {
+			s.activeSessions[userID] = activeSessionState{
+				sessionID:  current.sessionID,
+				lastActive: now,
+			}
+			resolvedID = current.sessionID
+		} else {
+			oldSessionID = current.sessionID
+			s.sessionSeq++
+			newID := fmt.Sprintf("%s:%d-%d", userID, now.Unix(), s.sessionSeq)
+			s.activeSessions[userID] = activeSessionState{
+				sessionID:  newID,
+				lastActive: now,
+			}
+			resolvedID = newID
+		}
+	} else {
+		s.activeSessions[userID] = activeSessionState{
+			sessionID:  state.sessionID,
+			lastActive: now,
+		}
+		resolvedID = state.sessionID
+	}
+	s.sessionMu.Unlock()
+
+	if oldSessionID != "" {
+		if err := s.sessionService.Delete(ctx, &session.DeleteRequest{
+			AppName:   AppName,
+			UserID:    userID,
+			SessionID: oldSessionID,
+		}); err != nil {
+			log.Printf("agent.resolveSessionID: delete rotated session failed (userID=%s sessionID=%s): %v", userID, oldSessionID, err)
+		}
+	}
+
+	return resolvedID
 }
 
 func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
@@ -282,7 +379,9 @@ func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
 		},
 		func(tctx adkagent.ToolContext, args CardIDArgs) (DisplayNamecardResult, error) {
 			if args.CardID != "" {
-				s.recordFoundCard(tctx.UserID(), args.CardID)
+				if collector, ok := tctx.Value(foundCardsCollectorKey{}).(*foundCardsCollector); ok {
+					collector.add(args.CardID)
+				}
 			}
 			return DisplayNamecardResult{
 				Message: fmt.Sprintf("已將名片 ID 標記為顯示：%s", args.CardID),
@@ -350,12 +449,14 @@ func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
 
 // RunQuery executes a conversational turn with the shared ADK Runner and persists the session to Firestore.
 func (s *ADKService) RunQuery(ctx context.Context, userID, msg string) (*SmartQueryResult, error) {
-	s.resetFoundCards(userID)
+	sessionID := s.resolveSessionID(ctx, userID)
+	collector := &foundCardsCollector{}
+	runCtx := context.WithValue(ctx, foundCardsCollectorKey{}, collector)
 
 	userContent := genai.NewContentFromText(msg, genai.RoleUser)
 	var finalText strings.Builder
 
-	for ev, err := range s.runner.Run(ctx, userID, userID, userContent, adkagent.RunConfig{}) {
+	for ev, err := range s.runner.Run(runCtx, userID, sessionID, userContent, adkagent.RunConfig{}) {
 		if err != nil {
 			return nil, err
 		}
@@ -368,14 +469,8 @@ func (s *ADKService) RunQuery(ctx context.Context, userID, msg string) (*SmartQu
 		}
 	}
 
-	// Also ingest updated session into long-term memory service
-	if getResp, err := s.sessionService.Get(ctx, &session.GetRequest{
-		AppName:   AppName,
-		UserID:    userID,
-		SessionID: userID,
-	}); err == nil && getResp != nil && getResp.Session != nil && s.memoryService != nil {
-		_ = s.memoryService.AddSessionToMemory(ctx, getResp.Session)
-	}
+	// Note: AddSessionToMemory is intentionally not called here while no memory retrieval tool
+	// is enabled, avoiding unbounded redundant writes to adk_memories.
 
 	reply := strings.TrimSpace(finalText.String())
 	if reply == "" {
@@ -384,7 +479,7 @@ func (s *ADKService) RunQuery(ctx context.Context, userID, msg string) (*SmartQu
 
 	return &SmartQueryResult{
 		ReplyText:    reply,
-		FoundCardIDs: s.consumeFoundCards(userID),
+		FoundCardIDs: collector.snapshot(),
 	}, nil
 }
 
