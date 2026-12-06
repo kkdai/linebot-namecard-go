@@ -19,6 +19,7 @@ import (
 
 	"github.com/kkdai/linebot-namecard-go/internal/config"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
+	"github.com/kkdai/linebot-namecard-go/internal/redact"
 )
 
 // CardRepository defines all namecard data and QR storage operations.
@@ -61,7 +62,6 @@ type StoreRepository struct {
 	storageBucket *gcs.BucketHandle
 	qrStore       qrObjectStore
 	bucketName    string
-	UploadQRFunc  func(ctx context.Context, pngBytes []byte, userID, cardID string) string
 }
 
 type qrObjectStore interface {
@@ -304,7 +304,7 @@ func (r *StoreRepository) ensureUserMigrated(ctx context.Context, userID string)
 
 	res, err := MigrateUserFromRTDB(ctx, r.primary, r.legacy, userID, false, r.now)
 	if err != nil {
-		log.Printf("storage.ensureUserMigrated: lazy migration failed (userID=%s): %v", userID, err)
+		log.Printf("storage.ensureUserMigrated: lazy migration failed (userID=%s): %v", redact.UserID(userID), err)
 		return
 	}
 	if res.AlreadyMigrated || res.MarkedMigrated {
@@ -328,7 +328,7 @@ func (r *StoreRepository) GetAllCards(ctx context.Context, userID string) map[st
 		}
 		res, err := r.primary.GetUserCards(ctx, userID)
 		if err != nil {
-			log.Printf("storage.GetAllCards: Firestore list failed (userID=%s): %v", userID, err)
+			log.Printf("storage.GetAllCards: Firestore list failed (userID=%s): %v", redact.UserID(userID), err)
 			return map[string]models.Namecard{}
 		}
 		r.setCachedCards(userID, res)
@@ -360,7 +360,7 @@ func (r *StoreRepository) GetCardByID(ctx context.Context, userID, cardID string
 		}
 		card, err := r.primary.GetCard(ctx, userID, cardID)
 		if err != nil {
-			log.Printf("storage.GetCardByID: Firestore get failed (userID=%s cardID=%s): %v", userID, cardID, err)
+			log.Printf("storage.GetCardByID: Firestore get failed (userID=%s cardID=%s): %v", redact.UserID(userID), cardID, err)
 			return nil
 		}
 		if card == nil {
@@ -409,7 +409,7 @@ func (r *StoreRepository) AddNamecard(ctx context.Context, card models.Namecard,
 	// Save to Firestore only (never write to legacy RTDB)
 	if r.primary != nil {
 		if err := r.primary.SetCard(ctx, userID, cardID, card); err != nil {
-			log.Printf("storage.AddNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
+			log.Printf("storage.AddNamecard: Firestore set failed (userID=%s cardID=%s): %v", redact.UserID(userID), cardID, err)
 			return ""
 		}
 		r.invalidateCache(userID)
@@ -445,7 +445,7 @@ func (r *StoreRepository) UpdateNamecard(ctx context.Context, userID, cardID str
 
 	if r.primary != nil {
 		if err := r.primary.SetCard(ctx, userID, cardID, *existing); err != nil {
-			log.Printf("storage.UpdateNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
+			log.Printf("storage.UpdateNamecard: Firestore set failed (userID=%s cardID=%s): %v", redact.UserID(userID), cardID, err)
 			return false
 		}
 		r.updateCachedCard(userID, cardID, *existing)
@@ -501,7 +501,7 @@ func (r *StoreRepository) UpdateNamecardField(ctx context.Context, userID, cardI
 
 	if r.primary != nil {
 		if err := r.primary.SetCard(ctx, userID, cardID, *card); err != nil {
-			log.Printf("storage.UpdateNamecardField: Firestore set failed (userID=%s cardID=%s field=%s): %v", userID, cardID, field, err)
+			log.Printf("storage.UpdateNamecardField: Firestore set failed (userID=%s cardID=%s field=%s): %v", redact.UserID(userID), cardID, field, err)
 			return false
 		}
 		r.updateCachedCard(userID, cardID, *card)
@@ -586,7 +586,7 @@ func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string
 		// Delete duplicate from Firestore only (never delete from legacy RTDB)
 		if r.primary != nil {
 			if err := r.primary.DeleteCard(ctx, userID, cid); err != nil {
-				log.Printf("storage.RemoveRedundantData: Firestore delete failed (userID=%s cardID=%s): %v", userID, cid, err)
+				log.Printf("storage.RemoveRedundantData: Firestore delete failed (userID=%s cardID=%s): %v", redact.UserID(userID), cid, err)
 				failed++
 				continue
 			}
@@ -682,9 +682,6 @@ func parseISO(s string) (time.Time, error) {
 }
 
 func (r *StoreRepository) UploadQRCodeToStorage(ctx context.Context, pngBytes []byte, userID, cardID string) string {
-	if r.UploadQRFunc != nil {
-		return r.UploadQRFunc(ctx, pngBytes, userID, cardID)
-	}
 	store := r.qrStore
 	if store == nil && r.storageBucket != nil {
 		store = &gcsQRObjectStore{bucket: r.storageBucket}
@@ -695,7 +692,7 @@ func (r *StoreRepository) UploadQRCodeToStorage(ctx context.Context, pngBytes []
 
 	blobName := fmt.Sprintf("qrcodes/%s/%s-%s.png", userID, cardID, uuid.NewString())
 	if err := store.WritePNG(ctx, blobName, pngBytes); err != nil {
-		log.Printf("storage.UploadQRCodeToStorage: write failed (userID=%s cardID=%s): %v", userID, cardID, err)
+		log.Printf("storage.UploadQRCodeToStorage: write failed (userID=%s cardID=%s): %v", redact.UserID(userID), cardID, err)
 		return ""
 	}
 
@@ -709,7 +706,7 @@ func (r *StoreRepository) UploadQRCodeToStorage(ctx context.Context, pngBytes []
 		Expires: now.Add(time.Duration(config.QRCodeSignedURLTTLSeconds) * time.Second),
 	})
 	if err != nil {
-		log.Printf("storage.UploadQRCodeToStorage: V4 SignedURL failed (ensure service account has iam.serviceAccounts.signBlob) (userID=%s cardID=%s): %v", userID, cardID, err)
+		log.Printf("storage.UploadQRCodeToStorage: V4 SignedURL failed (ensure service account has iam.serviceAccounts.signBlob) (userID=%s cardID=%s): %v", redact.UserID(userID), cardID, err)
 		return ""
 	}
 	return signedURL

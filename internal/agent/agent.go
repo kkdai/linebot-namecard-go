@@ -25,6 +25,7 @@ import (
 	"github.com/kkdai/linebot-namecard-go/internal/config"
 	internalmem "github.com/kkdai/linebot-namecard-go/internal/memory"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
+	"github.com/kkdai/linebot-namecard-go/internal/redact"
 	"github.com/kkdai/linebot-namecard-go/internal/storage"
 )
 
@@ -301,7 +302,7 @@ func (s *ADKService) resolveSessionID(ctx context.Context, userID string) string
 			UserID:    userID,
 			SessionID: oldSessionID,
 		}); err != nil {
-			log.Printf("agent.resolveSessionID: delete rotated session failed (userID=%s sessionID=%s): %v", userID, oldSessionID, err)
+			log.Printf("agent.resolveSessionID: delete rotated session failed (userID=%s sessionID=%s): %v", redact.UserID(userID), oldSessionID, err)
 		}
 	}
 

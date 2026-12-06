@@ -10,6 +10,7 @@ import (
 	"github.com/kkdai/linebot-namecard-go/internal/config"
 	"github.com/kkdai/linebot-namecard-go/internal/flex"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
+	"github.com/kkdai/linebot-namecard-go/internal/redact"
 )
 
 // FinalizeAndSaveCard checks for duplicates by email, stores the card, and replies to the user.
@@ -152,7 +153,7 @@ func (h *BotHandler) enrichExistingCardWithBackside(ctx context.Context, replyTo
 
 	rawResult, err := h.Vision.EnrichJSONWithBackside(ctx, string(existingJSON), backBytes, config.EnrichBacksidePrompt)
 	if err != nil {
-		log.Printf("bot.enrichExistingCardWithBackside: Vision failed (userID=%s cardID=%s): %v", userID, cardID, err)
+		log.Printf("bot.enrichExistingCardWithBackside: Vision failed (userID=%s cardID=%s): %v", redact.UserID(userID), cardID, err)
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 			{
 				Type:       "text",
@@ -201,7 +202,7 @@ func (h *BotHandler) HandleImageEvent(ctx context.Context, replyToken, userID, m
 func (h *BotHandler) HandleImageEventWithSet(ctx context.Context, replyToken, userID, messageID string, imageSet *ImageSet) error {
 	if userID != "" {
 		if err := h.Line.ShowLoadingAnimation(ctx, userID, config.LoadingAnimationSeconds); err != nil {
-			log.Printf("bot.HandleImageEventWithSet: ShowLoadingAnimation failed (userID=%s): %v", userID, err)
+			log.Printf("bot.HandleImageEventWithSet: ShowLoadingAnimation failed (userID=%s): %v", redact.UserID(userID), err)
 		}
 	}
 
@@ -234,7 +235,7 @@ func (h *BotHandler) HandleImageEventWithSet(ctx context.Context, replyToken, us
 		case imageSetPairedHere:
 			rawResult, err := h.Vision.GenerateJSONFromTwoImages(ctx, frontBytes, backBytes, config.DoubleSidedImagePrompt)
 			if err != nil {
-				log.Printf("bot.HandleImageEventWithSet: two-image Vision failed (userID=%s): %v", userID, err)
+				log.Printf("bot.HandleImageEventWithSet: two-image Vision failed (userID=%s): %v", redact.UserID(userID), err)
 				return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 					{
 						Type:       "text",
@@ -270,7 +271,7 @@ func (h *BotHandler) HandleImageEventWithSet(ctx context.Context, replyToken, us
 
 	rawResult, err := h.Vision.GenerateJSONFromImage(ctx, imageContent, config.ImagePrompt)
 	if err != nil {
-		log.Printf("bot.HandleImageEventWithSet: single-image Vision failed (userID=%s): %v", userID, err)
+		log.Printf("bot.HandleImageEventWithSet: single-image Vision failed (userID=%s): %v", redact.UserID(userID), err)
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 			{
 				Type:       "text",
