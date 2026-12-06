@@ -785,3 +785,126 @@ func TestADKService_ConcurrentSameUserRunQueryIsolatedFoundCards(t *testing.T) {
 		t.Errorf("RunQuery B FoundCardIDs = %v, want [card-B]", b.res.FoundCardIDs)
 	}
 }
+
+type syncBeforeCreateSessionService struct {
+	session.Service
+	expected    int
+	arrived     sync.WaitGroup
+	barrier     chan struct{}
+	mu          sync.Mutex
+	createCalls int
+	createErrs  int
+}
+
+func newSyncBeforeCreateSessionService(inner session.Service, expected int) *syncBeforeCreateSessionService {
+	s := &syncBeforeCreateSessionService{
+		Service:  inner,
+		expected: expected,
+		barrier:  make(chan struct{}),
+	}
+	s.arrived.Add(expected)
+	return s
+}
+
+func (s *syncBeforeCreateSessionService) Create(ctx context.Context, req *session.CreateRequest) (*session.CreateResponse, error) {
+	s.mu.Lock()
+	s.createCalls++
+	callNum := s.createCalls
+	s.mu.Unlock()
+
+	if callNum <= s.expected {
+		s.arrived.Done()
+		select {
+		case <-s.barrier:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	resp, err := s.Service.Create(ctx, req)
+	if err != nil {
+		s.mu.Lock()
+		s.createErrs++
+		s.mu.Unlock()
+	}
+	return resp, err
+}
+
+type staticTextModel struct {
+	text string
+}
+
+func (m *staticTextModel) Name() string {
+	return "mock-static-text"
+}
+
+func (m *staticTextModel) GenerateContent(_ context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		yield(&model.LLMResponse{
+			Content: genai.NewContentFromText(m.text, genai.RoleModel),
+		}, nil)
+	}
+}
+
+func TestADKService_ConcurrentSameUserNewSessionRace(t *testing.T) {
+	ctx := context.Background()
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	wrappedSess := newSyncBeforeCreateSessionService(internalmem.NewFirestoreSessionService(nil), 2)
+
+	svc, err := NewADKService(ctx, "test-project", "global", repo,
+		internalmem.NewUserStateStore(nil),
+		wrappedSess,
+		nil,
+		&staticTextModel{text: "ok"},
+	)
+	if err != nil {
+		t.Fatalf("NewADKService failed: %v", err)
+	}
+
+	type queryOut struct {
+		res *SmartQueryResult
+		err error
+	}
+	outA := make(chan queryOut, 1)
+	outB := make(chan queryOut, 1)
+
+	go func() {
+		res, err := svc.RunQuery(ctx, "race-user", "hello-A")
+		outA <- queryOut{res, err}
+	}()
+	go func() {
+		res, err := svc.RunQuery(ctx, "race-user", "hello-B")
+		outB <- queryOut{res, err}
+	}()
+
+	waitDone := make(chan struct{})
+	go func() {
+		wrappedSess.arrived.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		close(wrappedSess.barrier)
+	case <-time.After(3 * time.Second):
+		close(wrappedSess.barrier)
+		t.Fatal("timed out waiting for both concurrent RunQuery calls to reach Create barrier")
+	}
+
+	a := <-outA
+	b := <-outB
+	if a.err != nil {
+		t.Fatalf("RunQuery A failed: %v", a.err)
+	}
+	if b.err != nil {
+		t.Fatalf("RunQuery B failed: %v", b.err)
+	}
+
+	wrappedSess.mu.Lock()
+	calls, errs := wrappedSess.createCalls, wrappedSess.createErrs
+	wrappedSess.mu.Unlock()
+	if calls != 2 {
+		t.Errorf("expected 2 concurrent Create calls to exercise race, got %d", calls)
+	}
+	if errs != 1 {
+		t.Errorf("expected exactly 1 underlying Create already-exists error, got %d", errs)
+	}
+}

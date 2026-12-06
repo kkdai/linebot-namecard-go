@@ -447,9 +447,52 @@ func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
 	return []tool.Tool{tSearch, tGetAll, tGetByID, tDisplay, tUpdateMemo, tUpdateField}, nil
 }
 
+// isSessionAlreadyExistsError reports whether err indicates that the session was already
+// created concurrently by another request.
+//
+// google.golang.org/adk/session (e.g. session/inmemory.go in adk@v1.9.0) does not export a
+// sentinel error for duplicate session IDs and instead returns a formatted string error
+// ("session <id> already exists"). Keep this check centralized in one helper so any future
+// ADK sentinel error or format change only needs to be updated here.
+func isSessionAlreadyExistsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "already exists")
+}
+
+// ensureSessionExists guarantees that the resolved session exists before runner.Run is invoked.
+// When two concurrent RunQuery calls for the same user resolve to the same newly rotated sessionID
+// and both observe Get missing, both call Create; the loser receives "already exists" and treats
+// it as success because the winner has just created the session.
+func (s *ADKService) ensureSessionExists(ctx context.Context, userID, sessionID string) error {
+	if s.sessionService == nil {
+		return nil
+	}
+	if resp, err := s.sessionService.Get(ctx, &session.GetRequest{
+		AppName:   AppName,
+		UserID:    userID,
+		SessionID: sessionID,
+	}); err == nil && resp != nil && resp.Session != nil {
+		return nil
+	}
+	_, err := s.sessionService.Create(ctx, &session.CreateRequest{
+		AppName:   AppName,
+		UserID:    userID,
+		SessionID: sessionID,
+	})
+	if err != nil && !isSessionAlreadyExistsError(err) {
+		return err
+	}
+	return nil
+}
+
 // RunQuery executes a conversational turn with the shared ADK Runner and persists the session to Firestore.
 func (s *ADKService) RunQuery(ctx context.Context, userID, msg string) (*SmartQueryResult, error) {
 	sessionID := s.resolveSessionID(ctx, userID)
+	if err := s.ensureSessionExists(ctx, userID, sessionID); err != nil {
+		return nil, err
+	}
 	collector := &foundCardsCollector{}
 	runCtx := context.WithValue(ctx, foundCardsCollectorKey{}, collector)
 
