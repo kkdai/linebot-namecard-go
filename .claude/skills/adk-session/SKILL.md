@@ -19,7 +19,7 @@ Read any counterexample with the pstack `/statechart` skill: point it at a copy 
 
 ## What is verified
 
-Model of **one user** whose RunQuery calls run concurrently (3 calls, `MaxEvents=2`, 2 appends per call, idle timeout 1 tick, ≤5 sessions minted). One TLA+ step = one atomic step in the code (a block under `s.sessionMu`, or one session-service call).
+Model of **one user** whose RunQuery calls run concurrently (3 calls, `MaxEvents=2`, 2 appends per call, idle timeout 1 tick, time ≤2 ticks, ≤5 sessions minted). One TLA+ step = one atomic step in the code (a block under `s.sessionMu`, or one session-service call).
 
 | Property | In plain words | Harm if broken |
 |---|---|---|
@@ -31,49 +31,55 @@ Model of **one user** whose RunQuery calls run concurrently (3 calls, `MaxEvents
 
 ### Results as of the sync commit
 
-`./tla/run.sh` asserts each row. `current` = model of today's code; other variants are broken (or candidate-fixed) versions.
+`./tla/run.sh` asserts each row. `current` = model of the code after #21 (`resolveSessionID` returning a `release` func, `inflightSessions`, `pendingDeletes`, decision re-made under `sessionMu`). `previous` = the code before #21 (commit `0a2af4c`/`539eb82`). The other variants are mutants of `current` with one safety mechanism removed.
 
 | Model | Variant | Invariant | Expected | Meaning |
 |---|---|---|---|---|
-| SessionLifecycle | current | NoAlreadyExists | pass | #17 fix holds |
-| SessionLifecycle | current | NoDeleteInUse | **fail** | **bug in current code (finding 1)** |
-| SessionLifecycle | current | NoOrphanSession | **fail** | **bug in current code (finding 2)** |
+| SessionLifecycle | current | NoAlreadyExists, NoDeleteInUse, NoOrphanSession | pass | #17 and #21 fixes hold (3 requests, ≤5 sessions, time may pass at any point) |
+| SessionLifecycle | previous | NoAlreadyExists | pass | #17 fix held |
+| SessionLifecycle | previous | NoDeleteInUse | fail | old finding 1 (see below) |
+| SessionLifecycle | previous | NoOrphanSession | fail | old finding 2 (see below) |
 | SessionLifecycle | no_ensure | NoAlreadyExists | fail | remove `ensureSessionExists` → reproduces #17 |
 | SessionLifecycle | ensure_strict | NoAlreadyExists | fail | `ensureSessionExists` not tolerating "already exists" → #17 |
-| SessionLifecycle | candidate | all three | pass | sketch of one fix (pin session while in use, re-decide under lock, deferred delete) — proves the properties are satisfiable; it is NOT product code |
+| SessionLifecycle | no_pin | NoDeleteInUse | fail | `current` without the `inflightSessions[old] > 0` check → delete in use |
+| SessionLifecycle | stale_keep | NoOrphanSession | fail | `current` without the "adopt current" case and keeping the snapshot sid → orphan |
 | SessionLocks | current | both | pass | refcount protocol is sound |
 | SessionLocks | no_cleanup | LockMapEmptyAtRest | fail | never delete entry → #11 leak |
 | SessionLocks | no_refcount | MutualExclusion | fail | delete entry on every unlock → two holders |
 
-### Findings (current code violates these — product code intentionally untouched)
+The `current` passes are not vacuous: TLC reaches states with a pending delete, a release-time delete, an "adopt current" decision and three rotations.
 
-1. **NoDeleteInUse.** Three quick messages from one user near the 40-event cap: request A resolves session S1; another request pushes S1 to the cap; request C's `resolveSessionID` sees `Events().Len() >= maxEvents`, rotates to S2 and `sessionService.Delete(S1)` while A is still in `runner.Run`; A's next `AppendEvent` fails with `session not found` and A's `RunQuery` returns an error.
-2. **NoOrphanSession.** Request B reads `state=S1` (not at cap yet) and, before its second `sessionMu` block, request C rotates to S2 and deletes S1. B's "keep" branch then does `s.activeSessions[userID] = {state.sessionID (stale S1), now}`, overwriting C's rotation. `ensureSessionExists` recreates S1; S2 (used by C) is no longer active and is never deleted.
+### Findings fixed by #21 (kept as the `previous` rows)
 
-Both reproduce on the real code with `replay_findings_test.go.txt` in this folder (copy to `internal/agent/zz_replay_test.go`, `go test ./internal/agent -run TestReplay -v`, delete it again; it asserts the buggy behaviour, so it must not stay in the tree — once a finding is fixed its replay fails with "finding not reproduced", which is the cue to flip the `current` row in `run.sh` to `pass`).
+1. **NoDeleteInUse.** Request A resolves S1; another request pushes S1 to the event cap; request C's `resolveSessionID` rotates to S2 and `sessionService.Delete(S1)` while A is still in `runner.Run`; A's next `AppendEvent` fails with `session not found`. Fix: `inflightSessions` pin + `pendingDeletes`, delete on the last `release()`.
+2. **NoOrphanSession.** Request B reads `state=S1`; before its second `sessionMu` block C rotates to S2 and deletes S1; B's old "keep" branch wrote the stale snapshot sid back over C's rotation, so S2 was never deleted. Fix: the decision is re-made under the lock from `activeSessions[userID]` (`case current.sessionID != state.sessionID` adopts it).
+
+Real-code replays live in `internal/agent/session_rotation_test.go` (`TestReplay*`, `TestSessionRotation_*`).
 
 ## Covered code
 
 Sync commit and versions (move these forward only after you have confirmed the models describe the code at the new commit):
 
-**Sync commit:** `539eb82` (code in the files below is unchanged since; last diff since 0a2af4c was log redaction of user and session IDs, an archtest:allow comment on isSessionAlreadyExistsError, and unmodelled config fields — none change a modelled step)
+**Sync commit:** `89625a3` — the models were confirmed against the **uncommitted #21 fix in worktree `fix/21`** (`resolveSessionID`/`releaseSession`/`deleteRotatedSession`); `sync-check.sh` will report "changed" until that fix is committed. After it is committed, re-run `./tla/run.sh`, diff the fix commit against the model once more, then move this to that commit.
 **ADK version modelled:** `v1.9.0`
 
 | Code | Model |
 |---|---|
-| `internal/agent/agent.go`: `resolveSessionID` (two `sessionMu` blocks, event-count `Get` outside the lock, adopt/rotate/keep branches, `Delete` of `oldSessionID`) | `Snapshot`, `EventCheck`, `Decide`, `DeleteOld` in `SessionLifecycle.tla` |
+| `internal/agent/agent.go`: `resolveSessionID` (snapshot under `sessionMu`; event-count `Get` outside the lock; second `sessionMu` block with `switch` rotate/adopt/rotate/keep, `inflightSessions[resolved]++`, `pendingDeletes` or delete-now; `deleteRotatedSession` after unlock) | `Snapshot`, `EventCheck`, `Decide`, `DeleteOld` in `SessionLifecycle.tla` |
+| `internal/agent/agent.go`: `releaseSession` (via `RunQuery`'s `defer release()`, also on error paths), `deleteRotatedSession` | `Finish`, `ReleaseDelete` |
 | `internal/agent/agent.go`: `ensureSessionExists`, `isSessionAlreadyExistsError`, `RunQuery` | `EnsureGet`, `EnsureCreate`, `Finish` |
 | ADK `runner.Run` with `AutoCreateSession: true` (`Get`, then `Create` on miss) | `RunGet`, `RunCreate`, `Append` |
 | ADK `session` in-memory `Create` ("already exists"), `Delete`, `AppendEvent` (ErrNotFound) | semantics of those actions |
 | `internal/memory/memory.go`: `lockSession`, `sessionLockEntry` | `SessionLocks.tla` |
 | `internal/memory/memory.go`: `FirestoreSessionService.Create/Get/Delete/AppendEvent` | each is one atomic step (the per-session lock serialises them) |
-| `internal/config/config.go`: `ADKSessionIdleTimeoutSeconds`, `ADKSessionMaxEvents` | `IdleTimeout`, `MaxEvents` (scaled down) |
+| `internal/config/config.go`: `ADKSessionIdleTimeoutSeconds`, `ADKSessionMaxEvents`, `ADKSessionDeleteTimeoutSeconds` | `IdleTimeout`, `MaxEvents` (scaled down); delete timeout not modelled |
 
 ### Assumptions and what is NOT covered
 
 - One Cloud Run instance. `activeSessions` is a process-local map, so two instances can disagree on the active session; Firestore hydration is treated as "the service has the session".
 - One user. Sessions of different users are independent (keys include user id).
-- A RunQuery finishes within the idle timeout, so time ticks only when no request is mid-flight (idle rotation vs in-flight work is excluded).
+- Time may pass at any point for `current` (a run longer than the idle timeout is covered because the session is pinned); the `previous` rows only let time pass while no request was in flight.
+- `deleteRotatedSession` failures (timeout, Firestore error) are only logged in the code and are not modelled: a failed delete leaves a stray session doc. `context.WithoutCancel` only stops a cancelled request context from causing that failure (checked by `TestSessionRotation_DeferredDeleteSucceedsWhenCtxCancelled`, not by TLA+).
 - `AppendEvent` count per run, `MaxEvents`, and session count are scaled down; a pass is a pass for that bound (3 requests, ≤5 sessions), not a proof for all sizes.
 - Firestore persistence errors, event trimming (`MaxPayloadBytes`), `FirestoreMemoryService`, and the `Create` path with empty SessionID are not modelled. `SessionLocks` models one key with 3 goroutines × 2 lock cycles.
 
@@ -82,9 +88,10 @@ Sync commit and versions (move these forward only after you have confirmed the m
 1. `./tla/sync-check.sh`. Silent "unchanged" → nothing to do except run `./tla/run.sh` if you touched anything near it.
 2. If it lists changed files: read the diff against the table above. If a step was added/removed/reordered between locks or service calls, update the matching action in `tla/*.tla`; keep names from the code.
 3. `./tla/run.sh`. Read a result that differs from the table like this:
-   - A `current` row flipped from fail to pass after you fixed a finding → intended; set that row to `pass` in `run.sh` and this table, and delete/flip the finding.
    - A `current` row flipped to **fail** → either you introduced a real bug (show the counterexample path in code words, fix the code) or the model no longer matches (fix the model). Decide by replaying the path against the real code (see the replay test pattern); never weaken an invariant to get green.
    - A broken-variant row now **passes** → the model lost the ability to see that bug; fix the model before trusting anything else.
 4. Only then move **Sync commit** (and **ADK version modelled** if `go.mod` changed) to the current `git rev-parse --short HEAD`.
+
+Keep `previous` and the mutants: they are the proof that each property can fail. When the code changes shape again, change `current` to match, and re-derive each mutant by removing the same mechanism from the new code.
 
 Do not modify product code to make the checks pass without the user asking; open an issue with the counterexample instead.

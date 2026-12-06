@@ -4,8 +4,9 @@
 #
 # For every (model, variant, invariant) it checks that TLC gives the EXPECTED
 # result.  "current" = the model of today's code; the other variants are
-# deliberately broken (or candidate-fixed) versions that prove each invariant
-# can fail (or pass).  Exit 0 only when every result matches the table below.
+# deliberately broken mutants of "current" (and "previous", the pre-#21 code)
+# that prove each invariant
+# can fail.  Exit 0 only when every result matches the table below.
 set -euo pipefail
 
 TLA_VERSION=v1.7.4
@@ -38,13 +39,15 @@ fi
 # model | variant | invariant | expected   (expected: pass | fail)
 CASES='
 SessionLifecycle|current|NoAlreadyExists|pass
-SessionLifecycle|current|NoDeleteInUse|fail
-SessionLifecycle|current|NoOrphanSession|fail
+SessionLifecycle|current|NoDeleteInUse|pass
+SessionLifecycle|current|NoOrphanSession|pass
+SessionLifecycle|previous|NoAlreadyExists|pass
+SessionLifecycle|previous|NoDeleteInUse|fail
+SessionLifecycle|previous|NoOrphanSession|fail
 SessionLifecycle|no_ensure|NoAlreadyExists|fail
 SessionLifecycle|ensure_strict|NoAlreadyExists|fail
-SessionLifecycle|candidate|NoAlreadyExists|pass
-SessionLifecycle|candidate|NoDeleteInUse|pass
-SessionLifecycle|candidate|NoOrphanSession|pass
+SessionLifecycle|no_pin|NoDeleteInUse|fail
+SessionLifecycle|stale_keep|NoOrphanSession|fail
 SessionLocks|current|MutualExclusion|pass
 SessionLocks|current|LockMapEmptyAtRest|pass
 SessionLocks|no_cleanup|LockMapEmptyAtRest|fail

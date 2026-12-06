@@ -24,10 +24,18 @@ CONSTANTS
     IdleTimeout,   \* config.ADKSessionIdleTimeoutSeconds (scaled down)
     MaxTime,       \* clock bound
     MaxSeq,        \* bound on s.sessionSeq (number of sessions ever minted)
-    Variant        \* "current" | "no_ensure" | "ensure_strict" | "candidate"
+    Variant        \* "current" = code after #21 (fix/21)
+                   \* "previous" = code at 0a2af4c (before #21)
+                   \* mutants of current: "no_ensure" | "ensure_strict" |
+                   \*                     "no_pin" | "stale_keep"
 
 NoSid == 0
 SessIds == 1..MaxSeq
+
+\* Everything except "previous" has the #21 structure: inflightSessions pins,
+\* pendingDeletes, decision re-made under sessionMu, release in RunQuery's defer.
+Modern == Variant # "previous"
+Pinned == Modern /\ Variant # "no_pin"
 
 VARIABLES
     active,    \* s.activeSessions[userID]: [sid, last]; sid = NoSid when absent
@@ -35,8 +43,8 @@ VARIABLES
     now,       \* s.now()
     sessions,  \* set of session ids that exist in the session service
     events,    \* events[sid] = number of events in that session
-    inflight,  \* candidate only: requests currently using each sid
-    pendDel,   \* candidate only: rotated sids whose delete waits for inflight=0
+    inflight,  \* s.inflightSessions (current): requests using each sid
+    pendDel,   \* s.pendingDeletes (current): rotated sids waiting for inflight=0
     pc,        \* per request program counter
     snapSid,   \* `state` read under sessionMu at the top of resolveSessionID
     needRot,   \* `needRotate`
@@ -68,7 +76,7 @@ Init ==
 
 Fail(r, why) ==
     /\ failure' = [failure EXCEPT ![r] = why]
-    /\ pc' = [pc EXCEPT ![r] = "failed"]
+    /\ pc' = [pc EXCEPT ![r] = IF Modern THEN "finish" ELSE "failed"]
 
 \* Remove a session from the service (FirestoreSessionService.Delete).
 DropSession(s) ==
@@ -98,61 +106,66 @@ EventCheck(r) ==
     /\ UNCHANGED <<active, seq, now, sessions, events, inflight, pendDel,
                    snapSid, oldSid, sid, done, failure>>
 
-\* Second s.sessionMu block: adopt / rotate / keep, then record resolvedID.
-\* "candidate" re-reads everything under the lock and pins the session.
+\* Second s.sessionMu block.
+\* "previous": adopt / rotate / keep decided from the stale snapshot.
+\* Modern (#21): switch { current empty or idle -> rotate;
+\*                        current != snapshot -> adopt current;
+\*                        needRotate -> rotate; default -> keep current },
+\* then inflightSessions[resolved]++ and, for a rotated-out session, either
+\* pendingDeletes (still pinned) or delete-now.
+CurSid == active.sid
+
 Decide(r) ==
     /\ pc[r] = "decide"
-    /\ IF Variant = "candidate"
-       THEN LET cur == active
-                rot == cur.sid = NoSid \/ Idle(cur.last)
-                       \/ (cur.sid \in sessions /\ events[cur.sid] >= MaxEvents)
-            IN  IF rot /\ seq < MaxSeq
-                THEN /\ seq' = seq + 1
-                     /\ active' = [sid |-> seq + 1, last |-> now]
-                     /\ sid' = [sid EXCEPT ![r] = seq + 1]
-                     /\ oldSid' = [oldSid EXCEPT ![r] = cur.sid]
-                     /\ inflight' = [inflight EXCEPT ![seq + 1] = @ + 1]
-                ELSE /\ ~rot
-                     /\ seq' = seq
-                     /\ active' = [sid |-> cur.sid, last |-> now]
-                     /\ sid' = [sid EXCEPT ![r] = cur.sid]
-                     /\ oldSid' = [oldSid EXCEPT ![r] = NoSid]
-                     /\ inflight' = [inflight EXCEPT ![cur.sid] = @ + 1]
-       ELSE IF needRot[r]
+    /\ IF Variant = "previous"
+       THEN IF needRot[r]
             THEN IF active.sid # NoSid /\ active.sid # snapSid[r]
                        /\ ~Idle(active.last)
                  THEN \* another request already rotated: adopt its session
                       /\ active' = [sid |-> active.sid, last |-> now]
                       /\ sid' = [sid EXCEPT ![r] = active.sid]
                       /\ oldSid' = [oldSid EXCEPT ![r] = NoSid]
-                      /\ UNCHANGED <<seq, inflight>>
+                      /\ UNCHANGED <<seq, inflight, pendDel>>
                  ELSE /\ seq < MaxSeq
                       /\ seq' = seq + 1
                       /\ active' = [sid |-> seq + 1, last |-> now]
                       /\ sid' = [sid EXCEPT ![r] = seq + 1]
                       /\ oldSid' = [oldSid EXCEPT ![r] = active.sid]
-                      /\ UNCHANGED inflight
+                      /\ UNCHANGED <<inflight, pendDel>>
             ELSE \* keep: NOTE it writes back the stale snapshot sid
                  /\ active' = [sid |-> snapSid[r], last |-> now]
                  /\ sid' = [sid EXCEPT ![r] = snapSid[r]]
                  /\ oldSid' = [oldSid EXCEPT ![r] = NoSid]
-                 /\ UNCHANGED <<seq, inflight>>
+                 /\ UNCHANGED <<seq, inflight, pendDel>>
+       ELSE LET caseA == active.sid = NoSid \/ Idle(active.last)
+                caseB == ~caseA /\ active.sid # snapSid[r] /\ Variant # "stale_keep"
+                caseC == ~caseA /\ ~caseB /\ needRot[r]
+                rotate == caseA \/ caseC
+                keepSid == IF Variant = "stale_keep" THEN snapSid[r] ELSE active.sid
+                res == IF rotate THEN seq + 1 ELSE IF caseB THEN active.sid ELSE keepSid
+                old == IF rotate THEN active.sid ELSE NoSid
+            IN  /\ (rotate => seq < MaxSeq)
+                /\ seq' = IF rotate THEN seq + 1 ELSE seq
+                /\ active' = [sid |-> res, last |-> now]
+                /\ sid' = [sid EXCEPT ![r] = res]
+                /\ inflight' = IF Pinned THEN [inflight EXCEPT ![res] = @ + 1] ELSE inflight
+                /\ IF old # NoSid /\ Pinned /\ inflight[old] > 0
+                   THEN /\ pendDel' = pendDel \cup {old}
+                        /\ oldSid' = [oldSid EXCEPT ![r] = NoSid]
+                   ELSE /\ pendDel' = pendDel \ {old}
+                        /\ oldSid' = [oldSid EXCEPT ![r] = old]
     /\ pc' = [pc EXCEPT ![r] = "delete"]
-    /\ UNCHANGED <<now, sessions, events, pendDel, snapSid, needRot, done, failure>>
+    /\ UNCHANGED <<now, sessions, events, snapSid, needRot, done, failure>>
 
-\* sessionService.Delete(oldSessionID) after releasing sessionMu.
-\* "candidate" defers the delete while another request still uses it.
+\* sessionService.Delete(oldSessionID) after releasing sessionMu
+\* (deleteRotatedSession: context.WithoutCancel + timeout, errors only logged).
 DeleteOld(r) ==
     /\ pc[r] = "delete"
     /\ pc' = [pc EXCEPT ![r] = IF Variant = "no_ensure" THEN "run_get" ELSE "ens_get"]
     /\ IF oldSid[r] = NoSid
-       THEN UNCHANGED <<sessions, events, pendDel>>
-       ELSE IF Variant = "candidate" /\ inflight[oldSid[r]] > 0
-            THEN /\ pendDel' = pendDel \cup {oldSid[r]}
-                 /\ UNCHANGED <<sessions, events>>
-            ELSE /\ DropSession(oldSid[r])
-                 /\ UNCHANGED pendDel
-    /\ UNCHANGED <<active, seq, now, inflight, snapSid, needRot, oldSid, sid,
+       THEN UNCHANGED <<sessions, events>>
+       ELSE DropSession(oldSid[r])
+    /\ UNCHANGED <<active, seq, now, inflight, pendDel, snapSid, needRot, oldSid, sid,
                    done, failure>>
 
 (* ---- ensureSessionExists ---------------------------------------------- *)
@@ -211,25 +224,36 @@ Append(r) ==
     /\ UNCHANGED <<active, seq, now, sessions, inflight, pendDel,
                    snapSid, needRot, oldSid, sid>>
 
-\* RunQuery returns.  "candidate" releases its pin and runs a deferred delete.
+\* RunQuery returns: `defer release()` -> releaseSession (modern only).
+\* Under sessionMu: inflight--, and if it reached 0 for a pending, non-active
+\* session the delete is done after unlock (next step).
 Finish(r) ==
     /\ pc[r] = "finish"
-    /\ pc' = [pc EXCEPT ![r] = "done"]
-    /\ IF Variant = "candidate"
+    /\ IF Pinned
        THEN LET n == inflight[sid[r]] - 1
-            IN  /\ inflight' = [inflight EXCEPT ![sid[r]] = n]
-                /\ IF n = 0 /\ sid[r] \in pendDel /\ active.sid # sid[r]
-                   THEN /\ DropSession(sid[r])
-                        /\ pendDel' = pendDel \ {sid[r]}
-                   ELSE UNCHANGED <<sessions, events, pendDel>>
-       ELSE UNCHANGED <<sessions, events, inflight, pendDel>>
-    /\ UNCHANGED <<active, seq, now, snapSid, needRot, oldSid, sid, done, failure>>
+                last == n <= 0 /\ sid[r] \in pendDel /\ active.sid # sid[r]
+            IN  /\ inflight' = [inflight EXCEPT ![sid[r]] = IF n < 0 THEN 0 ELSE n]
+                /\ pendDel' = IF last THEN pendDel \ {sid[r]} ELSE pendDel
+                /\ oldSid' = [oldSid EXCEPT ![r] = IF last THEN sid[r] ELSE NoSid]
+                /\ pc' = [pc EXCEPT ![r] = IF last THEN "rel_delete" ELSE "done"]
+       ELSE /\ pc' = [pc EXCEPT ![r] = "done"]
+            /\ UNCHANGED <<inflight, pendDel, oldSid>>
+    /\ UNCHANGED <<active, seq, now, sessions, events, snapSid, needRot, sid, done, failure>>
 
-\* Time passes only while no RunQuery is between start and finish (assumption:
-\* one run is shorter than the idle timeout).
+\* releaseSession -> deleteRotatedSession("releaseSession", ...)
+ReleaseDelete(r) ==
+    /\ pc[r] = "rel_delete"
+    /\ DropSession(oldSid[r])
+    /\ pc' = [pc EXCEPT ![r] = "done"]
+    /\ UNCHANGED <<active, seq, now, inflight, pendDel, snapSid, needRot, oldSid, sid,
+                   done, failure>>
+
+\* Modern: time may pass at any point (a run longer than the idle timeout is
+\* safe because the session is pinned).  "previous" was only checked with time
+\* passing while no RunQuery is in flight.
 Tick ==
     /\ now < MaxTime
-    /\ \A r \in Reqs : pc[r] \in {"start", "done", "failed"}
+    /\ Modern \/ \A r \in Reqs : pc[r] \in {"start", "done", "failed"}
     /\ now' = now + 1
     /\ UNCHANGED <<active, seq, sessions, events, inflight, pendDel,
                    pc, snapSid, needRot, oldSid, sid, done, failure>>
@@ -237,7 +261,7 @@ Tick ==
 Next ==
     \/ \E r \in Reqs : Snapshot(r) \/ EventCheck(r) \/ Decide(r) \/ DeleteOld(r)
                        \/ EnsureGet(r) \/ EnsureCreate(r)
-                       \/ RunGet(r) \/ RunCreate(r) \/ Append(r) \/ Finish(r)
+                       \/ RunGet(r) \/ RunCreate(r) \/ Append(r) \/ Finish(r) \/ ReleaseDelete(r)
     \/ Tick
 
 Spec == Init /\ [][Next]_vars
