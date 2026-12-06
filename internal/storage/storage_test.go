@@ -44,7 +44,7 @@ func TestStoreRepository_CRUDAndStatistics(t *testing.T) {
 	if !repo.UpdateNamecardField(ctx, "user-1", cid1, "title", "資深工程師") {
 		t.Errorf("expected UpdateNamecardField to succeed")
 	}
-	if !repo.UpdateNamecardMemo(ctx, cid1, "user-1", "在 GDG 活動認識") {
+	if !repo.UpdateNamecardMemo(ctx, "user-1", cid1, "在 GDG 活動認識") {
 		t.Errorf("expected UpdateNamecardMemo to succeed")
 	}
 
@@ -436,7 +436,7 @@ func TestStoreRepository_CacheTTLAndInvalidation(t *testing.T) {
 	}
 
 	// 6. UpdateNamecardMemo writes new value back into cardCache (no full reload)
-	if !repo.UpdateNamecardMemo(ctx, "c1", "user-1", "updated memo") {
+	if !repo.UpdateNamecardMemo(ctx, "user-1", "c1", "updated memo") {
 		t.Fatalf("expected UpdateNamecardMemo to succeed")
 	}
 	cardsAfterMemo := repo.GetAllCards(ctx, "user-1")
@@ -670,7 +670,7 @@ func TestStoreRepository_PrimaryWriteAndDeleteFailures(t *testing.T) {
 	}
 
 	// 4. UpdateNamecardMemo must return false and leave cache untouched
-	if ok := repo.UpdateNamecardMemo(ctx, "c1", "u1", "新備忘錄"); ok {
+	if ok := repo.UpdateNamecardMemo(ctx, "u1", "c1", "新備忘錄"); ok {
 		t.Errorf("expected UpdateNamecardMemo to return false on SetCard error")
 	}
 	if c := repo.GetCardByID(ctx, "u1", "c1"); c == nil || c.Memo != "初始備忘錄" || fs.getCounts["u1"] != 1 {

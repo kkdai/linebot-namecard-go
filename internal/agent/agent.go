@@ -137,7 +137,7 @@ type activeSessionState struct {
 // and the 6 namecard FunctionTools.
 type ADKService struct {
 	repo           storage.CardRepository
-	stateStore     *internalmem.UserStateStore
+	stateStore     internalmem.StateStore
 	sessionService session.Service
 	memoryService  memory.Service
 	llmModel       model.LLM
@@ -157,7 +157,7 @@ func NewADKService(
 	ctx context.Context,
 	projectID, location string,
 	repo storage.CardRepository,
-	stateStore *internalmem.UserStateStore,
+	stateStore internalmem.StateStore,
 	sessionSvc session.Service,
 	memorySvc memory.Service,
 	customLLM model.LLM,

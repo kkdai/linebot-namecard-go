@@ -28,7 +28,7 @@ type CardRepository interface {
 	GetNameFromCard(ctx context.Context, userID, cardID string) string
 	AddNamecard(ctx context.Context, card models.Namecard, userID string) string
 	UpdateNamecard(ctx context.Context, userID, cardID string, updated models.Namecard) bool
-	UpdateNamecardMemo(ctx context.Context, cardID, userID, memo string) bool
+	UpdateNamecardMemo(ctx context.Context, userID, cardID, memo string) bool
 	UpdateNamecardField(ctx context.Context, userID, cardID, field, value string) bool
 	CheckIfCardExists(ctx context.Context, card models.Namecard, userID string) string
 	RemoveRedundantData(ctx context.Context, userID string) (deleted int, failed int)
@@ -471,7 +471,7 @@ func (r *StoreRepository) UpdateNamecard(ctx context.Context, userID, cardID str
 	return true
 }
 
-func (r *StoreRepository) UpdateNamecardMemo(ctx context.Context, cardID, userID, memo string) bool {
+func (r *StoreRepository) UpdateNamecardMemo(ctx context.Context, userID, cardID, memo string) bool {
 	return r.UpdateNamecardField(ctx, userID, cardID, "memo", memo)
 }
 

@@ -104,6 +104,17 @@ func (f *FirestoreDocStore) ListDocs(ctx context.Context, collection string) (ma
 // 1. Shared UserStateStore (Shared In-Memory Cache + Firestore Persistence)
 // ============================================================================
 
+// StateStore defines the per-user multi-step interaction state store operations.
+type StateStore interface {
+	Get(ctx context.Context, userID string) (models.UserState, bool)
+	Set(ctx context.Context, userID string, state models.UserState)
+	Delete(ctx context.Context, userID string)
+	SweepExpiredStates(ctx context.Context, now float64)
+	Now() float64
+}
+
+var _ StateStore = (*UserStateStore)(nil)
+
 // DefaultNegativeCacheTTL is the default TTL for caching the absence of a user interaction state.
 const DefaultNegativeCacheTTL = 60 * time.Second
 
