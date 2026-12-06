@@ -459,6 +459,7 @@ func isSessionAlreadyExistsError(err error) bool {
 	if err == nil {
 		return false
 	}
+	//archtest:allow errstring reason="adk@v1.9.0 inmemory Create 只回傳普通 fmt.Errorf，沒有 sentinel 或型別" expires=2027-06-30 approved-by=kkdai
 	return strings.Contains(strings.ToLower(err.Error()), "already exists")
 }
 
