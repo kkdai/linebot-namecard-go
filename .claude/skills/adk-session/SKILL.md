@@ -56,7 +56,7 @@ Both reproduce on the real code with `replay_findings_test.go.txt` in this folde
 
 Sync commit and versions (move these forward only after you have confirmed the models describe the code at the new commit):
 
-**Sync commit:** `0a2af4c` (code in the files below is unchanged since)
+**Sync commit:** `539eb82` (code in the files below is unchanged since; last diff since 0a2af4c was log redaction of user and session IDs, an archtest:allow comment on isSessionAlreadyExistsError, and unmodelled config fields — none change a modelled step)
 **ADK version modelled:** `v1.9.0`
 
 | Code | Model |
