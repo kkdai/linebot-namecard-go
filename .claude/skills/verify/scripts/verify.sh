@@ -49,7 +49,7 @@ cmd_launch() {
 
   ( cd "$ROOT" && go build -o "$RUN/fakes" ./.claude/skills/verify/fakes ) || die "build fakes failed"
   local flags=(); [[ "${RACE:-1}" == "1" ]] && flags+=(-race)
-  ( cd "$ROOT" && go build "${flags[@]}" -o "$RUN/server" ./cmd/server ) || die "build server failed"
+  ( cd "$ROOT" && go build ${flags[@]+"${flags[@]}"} -o "$RUN/server" ./cmd/server ) || die "build server failed"
 
   "$RUN/fakes" -out "$evid/captured.jsonl" -port-file "$RUN/fake.port" >"$RUN/fakes.log" 2>&1 &
   local fake_pid=$!

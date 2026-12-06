@@ -61,6 +61,17 @@ jobs:
       - name: Local smoke test (async, no Docker)
         run: MODE=go DOCKER_BUILD=0 WEBHOOK_ASYNC=true ./scripts/local_test.sh
 
+      - name: Verify journey (real server + local LINE/Gemini fakes)
+        run: .claude/skills/verify/scripts/smoke.sh
+
+      - name: Upload verify evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-evidence
+          path: .claude/skills/verify/evidence/
+          if-no-files-found: ignore
+
   tla:
     name: TLA+ model check (ADK sessions)
     runs-on: ubuntu-latest

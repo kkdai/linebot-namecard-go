@@ -23,6 +23,8 @@ Nothing here reads real credentials: `env -i` starts the server with fake values
 
 Builds the fakes and the server (`-race`; `RACE=0` to skip), starts both on 127.0.0.1, and returns once `GET /` answers 200 (`PORT` default 18090). Starts from empty memory, so no seed or migration is needed. It refuses to run if an instance from this worktree is still alive or the port is taken; one instance per worktree, never double-drive. It prints the evidence directory for this run.
 
+CI runs the minimal journey (launch → image → query → postback → doctor → cleanup, asserting the replies) as `scripts/smoke.sh`.
+
 ## Doctor
 
 ```bash
