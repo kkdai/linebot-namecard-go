@@ -323,7 +323,11 @@ func main() {
 		log.Println("Cloud Firestore & Firebase Admin SDK initialized successfully.")
 	}
 	if fsClient != nil {
-		defer fsClient.Close()
+		defer func() {
+			if err := fsClient.Close(); err != nil {
+				log.Printf("Warning: failed to close Firestore client: %v", err)
+			}
+		}()
 	}
 
 	// 2. Initialize Shared Memory + Firestore Persistence Services

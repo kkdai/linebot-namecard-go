@@ -152,7 +152,11 @@ func (m *SDKLineMessenger) GetMessageContent(ctx context.Context, messageID stri
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close message content response body: %v", closeErr)
+		}
+	}()
 	return readLimitedBody(resp.Body, m.MaxImageBytes)
 }
 

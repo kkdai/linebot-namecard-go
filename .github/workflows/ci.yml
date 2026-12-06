@@ -29,6 +29,15 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Format check (gofmt)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Build
         run: go build ./...
 
@@ -41,8 +50,16 @@ jobs:
       - name: Staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
-      - name: Local smoke test (no Docker)
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+
+      - name: Local smoke test (sync, no Docker)
         run: MODE=go DOCKER_BUILD=0 ./scripts/local_test.sh
+
+      - name: Local smoke test (async, no Docker)
+        run: MODE=go DOCKER_BUILD=0 WEBHOOK_ASYNC=true ./scripts/local_test.sh
 
   ocr-eval:
     name: OCR Regression Eval (Manual)

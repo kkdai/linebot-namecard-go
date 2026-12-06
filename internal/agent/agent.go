@@ -134,7 +134,7 @@ type activeSessionState struct {
 }
 
 // ADKService manages the shared ADK Runner, shared Firestore SessionService, shared Firestore MemoryService,
-// and the namecard FunctionTools.
+// and the 6 namecard FunctionTools.
 type ADKService struct {
 	repo           storage.CardRepository
 	stateStore     *internalmem.UserStateStore

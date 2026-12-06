@@ -13,8 +13,9 @@
 1. **名片雙面／單面 OCR 結構化辨識 (`internal/gemini`)**：
    - 採用 `google.golang.org/genai` (`BackendVertexAI`) 搭配強制 JSON Schema (`NamecardSchema`)，支援單張名片辨識與正反雙面名片自動合併（中英文姓名、公司名稱智慧合併）。
 2. **Google ADK Go 智慧代理與 Function Tools (`internal/agent`)**：
-   - 使用 `google.golang.org/adk/agent/llmagent` 與 5 個強型別 `functiontool`：
-     - `get_all_namecards`：讀取使用者所有名片
+   - 使用 `google.golang.org/adk/agent/llmagent` 與 6 個強型別 `functiontool`：
+     - `search_namecards`：伺服器端關鍵字搜尋名片（預設回傳 10 筆、上限 50 筆）
+     - `get_all_namecards`：讀取使用者名片列表（最多回傳 50 筆與總筆數）
      - `get_namecard_by_id`：讀取單張名片詳情
      - `display_namecard`：標記名片顯示（$\le 4$ 張顯示 Giga Bubble 卡片、$> 4$ 張自動轉為消歧義清單）
      - `update_namecard_field` / `update_namecard_memo`：搭配二次確認沙盒 Flex Message 保護資料安全
@@ -31,14 +32,17 @@
 ### 本地驗證（與 CI 相同步驟）
 
 ```bash
-# 編譯、靜態分析與單元測試（含 race detector）
+# 格式檢查、編譯、靜態分析與單元測試（含 race detector）
+test -z "$(gofmt -l .)"
 go build ./...
 go vet ./...
 go test -race -count=1 ./...
 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...
 
-# 本地端到端煙霧測試（使用假憑證，不需 Docker 與雲端 Secret）
+# 本地端到端煙霧測試（sync 與 async 模式，使用假憑證，不需 Docker 與雲端 Secret）
 MODE=go DOCKER_BUILD=0 ./scripts/local_test.sh
+MODE=go DOCKER_BUILD=0 WEBHOOK_ASYNC=true ./scripts/local_test.sh
 ```
 
 ### OCR 辨識品質回歸測試

@@ -119,11 +119,12 @@ func TestNamecardFlexMsgActions(t *testing.T) {
 	actions := collectActions(generic)
 	var uris, datas []string
 	for _, a := range actions {
-		if a["type"] == "uri" {
+		switch a["type"] {
+		case "uri":
 			if u, ok := a["uri"].(string); ok {
 				uris = append(uris, u)
 			}
-		} else if a["type"] == "postback" {
+		case "postback":
 			if d, ok := a["data"].(string); ok {
 				datas = append(datas, d)
 			}

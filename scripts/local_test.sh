@@ -16,9 +16,10 @@
 # and no real data can be touched. No real secrets are stored in this script.
 #
 # Usage:
-#   scripts/local_test.sh                # go build (-race) + run binary
-#   MODE=docker scripts/local_test.sh    # docker build + docker run
-#   DOCKER_BUILD=1 scripts/local_test.sh # go mode, plus verify `docker build`
+#   scripts/local_test.sh                    # go build (-race) + run binary
+#   WEBHOOK_ASYNC=true scripts/local_test.sh # run with async webhook processing (or ASYNC=1)
+#   MODE=docker scripts/local_test.sh        # docker build + docker run
+#   DOCKER_BUILD=1 scripts/local_test.sh     # go mode, plus verify `docker build`
 #   PORT=18080 RACE=0 KEEP_LOGS=1 scripts/local_test.sh
 #
 # Exit code: 0 = all checks passed, 1 = at least one check failed.
@@ -33,6 +34,10 @@ DOCKER_BUILD="${DOCKER_BUILD:-0}"
 KEEP_LOGS="${KEEP_LOGS:-0}"
 IMAGE_TAG="${IMAGE_TAG:-linebot-namecard-go:localtest}"
 REQ_TIMEOUT="${REQ_TIMEOUT:-60}"
+WEBHOOK_ASYNC="${WEBHOOK_ASYNC:-}"
+if [[ "${ASYNC:-0}" == "1" && -z "$WEBHOOK_ASYNC" ]]; then
+  WEBHOOK_ASYNC="true"
+fi
 
 # Fake values only. Never put real secrets here.
 FAKE_SECRET="local-test-fake-channel-secret"
@@ -178,6 +183,7 @@ if [[ "$MODE" == "docker" ]]; then
   docker run -d --name "$CONTAINER" -p "127.0.0.1:$PORT:8080" \
     -e ChannelSecret="$FAKE_SECRET" -e ChannelAccessToken="$FAKE_TOKEN" \
     -e PROJECT_ID="$FAKE_PROJECT" -e PORT=8080 \
+    -e WEBHOOK_ASYNC="$WEBHOOK_ASYNC" \
     -e GOOGLE_APPLICATION_CREDENTIALS_JSON="$(cat "$WORK/fake-sa.json")" \
     -e GOOGLE_APPLICATION_CREDENTIALS=/fake-sa.json \
     -v "$WORK/fake-sa.json:/fake-sa.json:ro" \
@@ -191,11 +197,12 @@ else
     cat "$WORK/build.log"; fail "go build ./cmd/server"; exit 1
   fi
   pass "go build ./cmd/server"
-  info "starting server on :$PORT (log: $LOG)"
+  info "starting server on :$PORT (webhook_async=${WEBHOOK_ASYNC:-false}, log: $LOG)"
   env -i PATH="$PATH" HOME="$WORK" TMPDIR="$WORK" \
     CLOUDSDK_CONFIG="$WORK/gcloud" \
     ChannelSecret="$FAKE_SECRET" ChannelAccessToken="$FAKE_TOKEN" \
     PROJECT_ID="$FAKE_PROJECT" PORT="$PORT" \
+    WEBHOOK_ASYNC="$WEBHOOK_ASYNC" \
     GOOGLE_APPLICATION_CREDENTIALS="$WORK/fake-sa.json" \
     GOOGLE_APPLICATION_CREDENTIALS_JSON="$(cat "$WORK/fake-sa.json")" \
     GORACE="halt_on_error=0" \

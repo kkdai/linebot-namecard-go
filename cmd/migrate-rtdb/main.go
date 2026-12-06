@@ -86,7 +86,11 @@ func main() {
 		log.Fatalf("Failed to initialize cloud clients: %v", err)
 	}
 	if fsClient != nil {
-		defer fsClient.Close()
+		defer func() {
+			if err := fsClient.Close(); err != nil {
+				log.Printf("Failed to close Firestore client: %v", err)
+			}
+		}()
 	}
 	if rtdbClient == nil {
 		log.Fatal("Failed to initialize Firebase RTDB client (check FIREBASE_URL and credentials)")
