@@ -302,7 +302,7 @@ func (s *ADKService) resolveSessionID(ctx context.Context, userID string) string
 			UserID:    userID,
 			SessionID: oldSessionID,
 		}); err != nil {
-			log.Printf("agent.resolveSessionID: delete rotated session failed (userID=%s sessionID=%s): %v", redact.UserID(userID), oldSessionID, err)
+			log.Printf("agent.resolveSessionID: delete rotated session failed (userID=%s sessionID=%s): %v", redact.UserID(userID), redact.SessionID(oldSessionID), err)
 		}
 	}
 

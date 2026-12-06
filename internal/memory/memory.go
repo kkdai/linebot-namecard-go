@@ -525,7 +525,7 @@ func (s *FirestoreSessionService) persistSession(ctx context.Context, sess sessi
 	}
 	rawBytes, err := marshalBoundedSessionDoc(doc, s.maxEvents(), s.maxPayloadBytes())
 	if err != nil {
-		log.Printf("memory.FirestoreSessionService.persistSession: marshal failed (userID=%s sessionID=%s): %v", redact.UserID(sess.UserID()), sess.ID(), err)
+		log.Printf("memory.FirestoreSessionService.persistSession: marshal failed (userID=%s sessionID=%s): %v", redact.UserID(sess.UserID()), redact.SessionID(sess.ID()), err)
 		return
 	}
 	docID := sessionDocKey(sess.AppName(), sess.UserID(), sess.ID())
@@ -536,7 +536,7 @@ func (s *FirestoreSessionService) persistSession(ctx context.Context, sess sessi
 		"updated_at":   doc.UpdatedAt.Format(time.RFC3339),
 		"payload_json": string(rawBytes),
 	}); err != nil {
-		log.Printf("memory.FirestoreSessionService.persistSession: SaveDoc failed (userID=%s sessionID=%s): %v", redact.UserID(sess.UserID()), sess.ID(), err)
+		log.Printf("memory.FirestoreSessionService.persistSession: SaveDoc failed (userID=%s sessionID=%s): %v", redact.UserID(sess.UserID()), redact.SessionID(sess.ID()), err)
 	}
 }
 
@@ -547,7 +547,7 @@ func (s *FirestoreSessionService) hydrateFromFirestoreIfNeeded(ctx context.Conte
 	docID := sessionDocKey(appName, userID, sessionID)
 	data, err := s.store.LoadDoc(ctx, config.FirestoreADKSessionCollection, docID)
 	if err != nil {
-		log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: LoadDoc failed (userID=%s sessionID=%s): %v", redact.UserID(userID), sessionID, err)
+		log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: LoadDoc failed (userID=%s sessionID=%s): %v", redact.UserID(userID), redact.SessionID(sessionID), err)
 		return
 	}
 	if len(data) == 0 {
@@ -559,7 +559,7 @@ func (s *FirestoreSessionService) hydrateFromFirestoreIfNeeded(ctx context.Conte
 	}
 	var persisted persistedSessionDoc
 	if err := json.Unmarshal([]byte(rawJSON), &persisted); err != nil {
-		log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: unmarshal failed (userID=%s sessionID=%s): %v", redact.UserID(userID), sessionID, err)
+		log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: unmarshal failed (userID=%s sessionID=%s): %v", redact.UserID(userID), redact.SessionID(sessionID), err)
 		return
 	}
 
@@ -571,14 +571,14 @@ func (s *FirestoreSessionService) hydrateFromFirestoreIfNeeded(ctx context.Conte
 	})
 	if err != nil || createResp == nil || createResp.Session == nil {
 		if err != nil {
-			log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: inMemory.Create failed (userID=%s sessionID=%s): %v", redact.UserID(userID), sessionID, err)
+			log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: inMemory.Create failed (userID=%s sessionID=%s): %v", redact.UserID(userID), redact.SessionID(sessionID), err)
 		}
 		return
 	}
 	for _, ev := range persisted.Events {
 		if ev != nil {
 			if err := s.inMemory.AppendEvent(ctx, createResp.Session, ev); err != nil {
-				log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: AppendEvent failed (userID=%s sessionID=%s): %v", redact.UserID(userID), sessionID, err)
+				log.Printf("memory.FirestoreSessionService.hydrateFromFirestoreIfNeeded: AppendEvent failed (userID=%s sessionID=%s): %v", redact.UserID(userID), redact.SessionID(sessionID), err)
 			}
 		}
 	}
@@ -632,7 +632,7 @@ func (s *FirestoreSessionService) Delete(ctx context.Context, req *session.Delet
 	if s.store != nil {
 		docID := sessionDocKey(req.AppName, req.UserID, req.SessionID)
 		if err := s.store.DeleteDoc(ctx, config.FirestoreADKSessionCollection, docID); err != nil {
-			log.Printf("memory.FirestoreSessionService.Delete: DeleteDoc failed (userID=%s sessionID=%s): %v", redact.UserID(req.UserID), req.SessionID, err)
+			log.Printf("memory.FirestoreSessionService.Delete: DeleteDoc failed (userID=%s sessionID=%s): %v", redact.UserID(req.UserID), redact.SessionID(req.SessionID), err)
 		}
 	}
 	return err
@@ -651,7 +651,7 @@ func (s *FirestoreSessionService) AppendEvent(ctx context.Context, sess session.
 		UserID:    sess.UserID(),
 		SessionID: sess.ID(),
 	}); err != nil {
-		log.Printf("memory.FirestoreSessionService.AppendEvent: reload session failed (userID=%s sessionID=%s): %v", redact.UserID(sess.UserID()), sess.ID(), err)
+		log.Printf("memory.FirestoreSessionService.AppendEvent: reload session failed (userID=%s sessionID=%s): %v", redact.UserID(sess.UserID()), redact.SessionID(sess.ID()), err)
 	} else if updated != nil {
 		s.persistSession(ctx, updated.Session)
 	}
@@ -704,7 +704,7 @@ func (m *FirestoreMemoryService) AddSessionToMemory(ctx context.Context, sess se
 			"summary":    strings.Join(texts, "\n"),
 			"updated_at": time.Now().UTC().Format(time.RFC3339),
 		}); err != nil {
-			log.Printf("memory.FirestoreMemoryService.AddSessionToMemory: SaveDoc failed (userID=%s sessionID=%s): %v", redact.UserID(sess.UserID()), sess.ID(), err)
+			log.Printf("memory.FirestoreMemoryService.AddSessionToMemory: SaveDoc failed (userID=%s sessionID=%s): %v", redact.UserID(sess.UserID()), redact.SessionID(sess.ID()), err)
 		}
 	}
 	return err

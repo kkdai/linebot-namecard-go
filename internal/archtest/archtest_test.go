@@ -88,6 +88,14 @@ func f() {
 }`,
 	},
 	{
+		name: "raw session ID (embeds user ID) in a log line", rule: RuleUserIDLog, evidence: "internal/memory/memory.go:528-707 and agent.go:305 on pstack/integrate; local_test server log showed the user ID",
+		src: `package p
+func f() {
+	log.Printf("memory.FirestoreSessionService.persistSession: SaveDoc failed (userID=%s sessionID=%s): %v", redact.UserID(sess.UserID()), sess.ID(), err)
+	log.Printf("agent.resolveSessionID: delete rotated session failed (userID=%s sessionID=%s): %v", redact.UserID(userID), oldSessionID, err)
+}`,
+	},
+	{
 		name: "test hook field on a production struct", rule: RuleTestSeam, evidence: "#4/#5 (cb19f6b singleHook)",
 		src: `package p
 type v struct {
@@ -157,7 +165,7 @@ func TestRulesFailOnPastMistakes(t *testing.T) {
 func TestRulesAcceptFixedCode(t *testing.T) {
 	ok := `package p
 func f() {
-	log.Printf("failed (userID=%s): %v", redact.UserID(userID), err)
+	log.Printf("failed (userID=%s session=%s): %v", redact.UserID(userID), redact.SessionID(sessionID), err)
 	st := models.UserState{Action: a, ExpiresAt: now + config.InteractiveStateTimeoutSeconds}
 	c := &http.Client{Timeout: time.Second}
 	api, _ := messaging_api.NewMessagingApiAPI(tok, messaging_api.WithHTTPClient(c))

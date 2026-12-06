@@ -21,3 +21,17 @@ func TestUserID(t *testing.T) {
 		t.Errorf("empty ID should stay empty")
 	}
 }
+
+func TestSessionID(t *testing.T) {
+	const user = "U1234567890abcdef1234567890abcdef"
+	got := SessionID(user + ":1765000000-3")
+	if strings.Contains(got, user) {
+		t.Fatalf("SessionID leaked the user ID: %q", got)
+	}
+	if want := UserID(user) + ":1765000000-3"; got != want {
+		t.Errorf("SessionID = %q, want %q", got, want)
+	}
+	if strings.Contains(SessionID(user), user) {
+		t.Errorf("session ID without a suffix must still be hashed")
+	}
+}

@@ -219,6 +219,25 @@ func isUserIDName(name string) bool {
 	return false
 }
 
+// isSessionIDExpr matches sessionID-ish names and sess.ID(): ADK session IDs
+// embed the raw LINE user ID ("<userID>:<suffix>").
+func isSessionIDExpr(n ast.Node) (string, bool) {
+	switch x := n.(type) {
+	case *ast.Ident:
+		if strings.Contains(strings.ToLower(x.Name), "sessionid") {
+			return x.Name, true
+		}
+	case *ast.SelectorExpr:
+		if strings.Contains(strings.ToLower(x.Sel.Name), "sessionid") {
+			return x.Sel.Name, true
+		}
+		if id, ok := x.X.(*ast.Ident); ok && x.Sel.Name == "ID" && strings.Contains(strings.ToLower(id.Name), "sess") {
+			return id.Name + ".ID", true
+		}
+	}
+	return "", false
+}
+
 // userIDLog: a LINE user ID is personal data; logs get redact.UserID(id).
 func (c *checker) userIDLog() {
 	ast.Inspect(c.file, func(n ast.Node) bool {
@@ -232,7 +251,12 @@ func (c *checker) userIDLog() {
 		}
 		for _, a := range call.Args {
 			ast.Inspect(a, func(m ast.Node) bool {
-				if _, ok := isPkgCall(m, "redact", "UserID"); ok {
+				if _, ok := isPkgCall(m, "redact", "UserID", "SessionID"); ok {
+					return false
+				}
+				if name, ok := isSessionIDExpr(m); ok {
+					c.report(m.Pos(), RuleUserIDLog, fmt.Sprintf(
+						"%s is logged raw; session IDs embed the LINE user ID: log redact.SessionID(%s) from internal/redact", name, name))
 					return false
 				}
 				var hit string

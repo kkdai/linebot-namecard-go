@@ -32,7 +32,7 @@ below. Its error message names the replacement to use.
 | No test hooks/setters/test-only helpers in production code; inject a small interface and fake it in `_test.go` | #4 (`singleHook`), #5, leftover `UploadQRFunc`/`ClearAll` | `archtest` rule `test-seam` (names containing `Hook`/`ForTest`, docs saying “used in tests”) |
 | Every interactive `models.UserState` has `ExpiresAt` | #10 | `archtest` rule `state-expiry`; `UserStateStore.Get` also treats `ExpiresAt <= 0` as expired |
 | Every call that leaves the process has a timeout and derives from the caller's `ctx`: no `http.DefaultClient`, no `http.Client{}`/`http.Server{}` without timeouts, LINE SDK built with `WithHTTPClient`, no `context.Background()` under `internal/` | #12 | `archtest` rule `external-call` |
-| Never log a raw LINE user ID; log `redact.UserID(id)` | PII in logs (`userID=%s` in 30+ log lines) | `archtest` rule `userid-log` |
+| Never log a raw LINE user ID or session ID (it embeds the user ID); log `redact.UserID(id)` / `redact.SessionID(id)` | PII in logs (`userID=%s` in 30+ log lines) | `archtest` rule `userid-log` |
 | Code is gofmt-formatted and lint-clean | #14 (agy output not gofmt'd) | CI: `gofmt -l .` + golangci-lint + staticcheck (`.golangci.yml`) |
 | Errors shown to LINE users are fixed friendly text; details only in server logs | #13 | Judgment call, review only |
 | Do not change user-facing behavior in refactors/cleanups | — | Judgment call; handler tests pin replies |
