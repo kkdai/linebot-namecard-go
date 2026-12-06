@@ -1,9 +1,11 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +13,8 @@ import (
 
 	"google.golang.org/adk/session"
 	"google.golang.org/genai"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/kkdai/linebot-namecard-go/internal/config"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
@@ -18,13 +22,16 @@ import (
 
 // fakeDocStore is an in-memory fake simulating Cloud Firestore documents to verify persistence.
 type fakeDocStore struct {
-	mu   sync.Mutex
-	docs map[string]map[string]map[string]any
+	mu         sync.Mutex
+	docs       map[string]map[string]map[string]any
+	loadCounts map[string]int
+	loadErr    error
 }
 
 func newFakeDocStore() *fakeDocStore {
 	return &fakeDocStore{
-		docs: make(map[string]map[string]map[string]any),
+		docs:       make(map[string]map[string]map[string]any),
+		loadCounts: make(map[string]int),
 	}
 }
 
@@ -41,6 +48,10 @@ func (f *fakeDocStore) SaveDoc(_ context.Context, collection, docID string, data
 func (f *fakeDocStore) LoadDoc(_ context.Context, collection, docID string) (map[string]any, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.loadCounts[docID]++
+	if f.loadErr != nil {
+		return nil, f.loadErr
+	}
 	if f.docs[collection] == nil {
 		return nil, nil
 	}
@@ -473,5 +484,131 @@ func TestFirestoreSessionService_PerSessionLockingNoCrossUserBlocking(t *testing
 	svc.locksMu.Unlock()
 	if remainingLocks != 0 {
 		t.Errorf("expected sessionLocks map to be empty when idle, got %d entries", remainingLocks)
+	}
+}
+
+func TestFirestoreDocStore_LoadDocNotFoundReturnsNilWithoutLoggingError(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("NotFound returns (nil, nil) and UserStateStore.Get logs no error", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(origOut)
+
+		loadCalls := 0
+		docStore := &FirestoreDocStore{
+			getDoc: func(_ context.Context, _, _ string) (map[string]any, error) {
+				loadCalls++
+				return nil, status.Error(codes.NotFound, "document not found")
+			},
+		}
+
+		data, err := docStore.LoadDoc(ctx, config.FirestoreUserStateCollection, "missing-user")
+		if err != nil || data != nil {
+			t.Fatalf("expected (nil, nil) on codes.NotFound, got (%v, %v)", data, err)
+		}
+
+		stateStore := NewUserStateStore(docStore)
+		if _, ok := stateStore.Get(ctx, "missing-user"); ok {
+			t.Fatalf("expected no state for missing-user")
+		}
+		if strings.Contains(logBuf.String(), "LoadDoc failed") {
+			t.Errorf("expected no LoadDoc error log on NotFound, got: %s", logBuf.String())
+		}
+		if loadCalls != 2 {
+			t.Errorf("expected 2 LoadDoc calls total (1 direct + 1 via Get), got %d", loadCalls)
+		}
+	})
+
+	t.Run("non-NotFound error is returned and logged without poisoning negative cache", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(origOut)
+
+		loadCalls := 0
+		docStore := &FirestoreDocStore{
+			getDoc: func(_ context.Context, _, _ string) (map[string]any, error) {
+				loadCalls++
+				return nil, status.Error(codes.Unavailable, "firestore unavailable")
+			},
+		}
+
+		stateStore := NewUserStateStore(docStore)
+		if _, ok := stateStore.Get(ctx, "err-user"); ok {
+			t.Fatalf("expected false on Firestore error")
+		}
+		if !strings.Contains(logBuf.String(), "LoadDoc failed") {
+			t.Errorf("expected LoadDoc error log on Unavailable, got: %q", logBuf.String())
+		}
+		// Second Get must retry Firestore because transient errors must not be negatively cached
+		if _, ok := stateStore.Get(ctx, "err-user"); ok {
+			t.Fatalf("expected false on second Firestore error")
+		}
+		if loadCalls != 2 {
+			t.Errorf("expected transient error not to be negatively cached (want 2 calls, got %d)", loadCalls)
+		}
+	})
+}
+
+func TestUserStateStore_NegativeCache(t *testing.T) {
+	ctx := context.Background()
+	backing := newFakeDocStore()
+	now := 1000.0
+	store := NewUserStateStore(backing)
+	store.NowFunc = func() float64 { return now }
+	store.NegativeCacheTTL = 60 * time.Second
+
+	// 1. First Get misses memory and hits Firestore once, then caches absence
+	if _, ok := store.Get(ctx, "user-none"); ok {
+		t.Fatalf("expected no state for user-none")
+	}
+	if backing.loadCounts["user-none"] != 1 {
+		t.Fatalf("expected 1 Firestore LoadDoc on initial miss, got %d", backing.loadCounts["user-none"])
+	}
+
+	// Subsequent Gets within TTL must NOT hit Firestore
+	now = 1030.0
+	if _, ok := store.Get(ctx, "user-none"); ok {
+		t.Fatalf("expected negative cache hit to return false")
+	}
+	if _, ok := store.Get(ctx, "user-none"); ok {
+		t.Fatalf("expected negative cache hit to return false")
+	}
+	if backing.loadCounts["user-none"] != 1 {
+		t.Errorf("expected negative cache to suppress Firestore LoadDoc, got %d calls", backing.loadCounts["user-none"])
+	}
+
+	// 2. Advancing past NegativeCacheTTL expires negative cache and re-queries Firestore
+	now = 1060.0
+	if _, ok := store.Get(ctx, "user-none"); ok {
+		t.Fatalf("expected no state after negative cache expiry")
+	}
+	if backing.loadCounts["user-none"] != 2 {
+		t.Errorf("expected Firestore LoadDoc after negative cache expiry, got %d calls", backing.loadCounts["user-none"])
+	}
+
+	// 3. Set clears negative cache and returns active state
+	store.Set(ctx, "user-none", models.UserState{
+		Action:    models.ActionAddingMemo,
+		CardID:    "card-1",
+		ExpiresAt: now + 300,
+	})
+	st, ok := store.Get(ctx, "user-none")
+	if !ok || st.CardID != "card-1" {
+		t.Fatalf("expected active state after Set, got %+v (ok=%v)", st, ok)
+	}
+	if backing.loadCounts["user-none"] != 2 {
+		t.Errorf("expected memory hit after Set, got %d LoadDoc calls", backing.loadCounts["user-none"])
+	}
+
+	// 4. Delete updates negative cache so immediate Get does NOT hit Firestore
+	store.Delete(ctx, "user-none")
+	if _, ok := store.Get(ctx, "user-none"); ok {
+		t.Fatalf("expected no state after Delete")
+	}
+	if backing.loadCounts["user-none"] != 2 {
+		t.Errorf("expected Delete to populate negative cache and skip Firestore LoadDoc, got %d calls", backing.loadCounts["user-none"])
 	}
 }

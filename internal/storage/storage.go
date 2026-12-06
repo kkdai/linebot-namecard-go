@@ -102,8 +102,12 @@ func NewStoreRepository(fsClient *firestore.Client, rtdbClient *db.Client, bucke
 
 // NewStoreRepositoryWithStores creates a StoreRepository backed by the given CardStore and optional LegacyCardReader.
 func NewStoreRepositoryWithStores(primary CardStore, legacy LegacyCardReader, bucket *gcs.BucketHandle, bucketName string) *StoreRepository {
+	var memCards map[string]map[string]models.Namecard
+	if primary == nil {
+		memCards = make(map[string]map[string]models.Namecard)
+	}
 	return &StoreRepository{
-		memCards:      make(map[string]map[string]models.Namecard),
+		memCards:      memCards,
 		cardCache:     make(map[string]cardCacheEntry),
 		cacheTTL:      DefaultCacheTTL,
 		nowFunc:       time.Now,
@@ -213,6 +217,40 @@ func (r *StoreRepository) setCachedCards(userID string, cards map[string]models.
 	r.mu.Unlock()
 }
 
+func (r *StoreRepository) getCachedCard(userID, cardID string) (*models.Namecard, bool) {
+	if r.cacheTTL <= 0 {
+		return nil, false
+	}
+	r.mu.RLock()
+	entry, ok := r.cardCache[userID]
+	if !ok || !r.now().Before(entry.expiresAt) {
+		r.mu.RUnlock()
+		return nil, false
+	}
+	c, exists := entry.cards[cardID]
+	r.mu.RUnlock()
+	if !exists {
+		return nil, true
+	}
+	copied := c
+	return &copied, true
+}
+
+func (r *StoreRepository) updateCachedCard(userID, cardID string, card models.Namecard) {
+	if r.cacheTTL <= 0 {
+		return
+	}
+	r.mu.Lock()
+	if entry, ok := r.cardCache[userID]; ok && r.now().Before(entry.expiresAt) {
+		if entry.cards == nil {
+			entry.cards = make(map[string]models.Namecard)
+		}
+		entry.cards[cardID] = card
+		r.cardCache[userID] = entry
+	}
+	r.mu.Unlock()
+}
+
 func (r *StoreRepository) invalidateCache(userID string) {
 	r.mu.Lock()
 	delete(r.cardCache, userID)
@@ -291,14 +329,13 @@ func (r *StoreRepository) GetAllCards(ctx context.Context, userID string) map[st
 		res, err := r.primary.GetUserCards(ctx, userID)
 		if err != nil {
 			log.Printf("storage.GetAllCards: Firestore list failed (userID=%s): %v", userID, err)
-		} else {
-			r.cacheUserCards(userID, res)
-			r.setCachedCards(userID, res)
-			return cloneCardMap(res)
+			return map[string]models.Namecard{}
 		}
+		r.setCachedCards(userID, res)
+		return cloneCardMap(res)
 	}
 
-	// 2. Fallback to shared in-memory store
+	// 2. Pure in-memory mode (primary == nil)
 	r.mu.RLock()
 	copied := cloneCardMap(r.memCards[userID])
 	r.mu.RUnlock()
@@ -306,25 +343,42 @@ func (r *StoreRepository) GetAllCards(ctx context.Context, userID string) map[st
 	return copied
 }
 
-func (r *StoreRepository) cacheUserCards(userID string, cards map[string]models.Namecard) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.memCards[userID] = make(map[string]models.Namecard, len(cards))
-	for k, v := range cards {
-		r.memCards[userID][k] = v
-	}
-}
-
 func (r *StoreRepository) GetCardByID(ctx context.Context, userID, cardID string) *models.Namecard {
 	if cardID == "" {
 		return nil
 	}
-	all := r.GetAllCards(ctx, userID)
-	if c, ok := all[cardID]; ok {
-		copied := c
+
+	// 1. Check per-user short-TTL in-memory cache first
+	if card, hit := r.getCachedCard(userID, cardID); hit {
+		return card
+	}
+
+	// 2. Firestore-primary single-document read
+	if r.primary != nil {
+		if r.legacy != nil {
+			r.ensureUserMigrated(ctx, userID)
+		}
+		card, err := r.primary.GetCard(ctx, userID, cardID)
+		if err != nil {
+			log.Printf("storage.GetCardByID: Firestore get failed (userID=%s cardID=%s): %v", userID, cardID, err)
+			return nil
+		}
+		if card == nil {
+			return nil
+		}
+		copied := *card
 		return &copied
 	}
-	return nil
+
+	// 3. Pure in-memory mode (primary == nil)
+	r.mu.RLock()
+	c, ok := r.memCards[userID][cardID]
+	r.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	copied := c
+	return &copied
 }
 
 func (r *StoreRepository) GetNameFromCard(ctx context.Context, userID, cardID string) string {
@@ -358,10 +412,15 @@ func (r *StoreRepository) AddNamecard(ctx context.Context, card models.Namecard,
 			log.Printf("storage.AddNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
 			return ""
 		}
+		r.invalidateCache(userID)
+		return cardID
 	}
 
-	// Save to shared memory and invalidate TTL cache
+	// Pure in-memory mode (primary == nil)
 	r.mu.Lock()
+	if r.memCards == nil {
+		r.memCards = make(map[string]map[string]models.Namecard)
+	}
 	if r.memCards[userID] == nil {
 		r.memCards[userID] = make(map[string]models.Namecard)
 	}
@@ -389,14 +448,25 @@ func (r *StoreRepository) UpdateNamecard(ctx context.Context, userID, cardID str
 			log.Printf("storage.UpdateNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
 			return false
 		}
+		r.updateCachedCard(userID, cardID, *existing)
+		return true
 	}
 
 	r.mu.Lock()
+	if r.memCards == nil {
+		r.memCards = make(map[string]map[string]models.Namecard)
+	}
 	if r.memCards[userID] == nil {
 		r.memCards[userID] = make(map[string]models.Namecard)
 	}
 	r.memCards[userID][cardID] = *existing
-	delete(r.cardCache, userID)
+	if entry, ok := r.cardCache[userID]; ok && r.now().Before(entry.expiresAt) {
+		if entry.cards == nil {
+			entry.cards = make(map[string]models.Namecard)
+		}
+		entry.cards[cardID] = *existing
+		r.cardCache[userID] = entry
+	}
 	r.mu.Unlock()
 	return true
 }
@@ -434,14 +504,25 @@ func (r *StoreRepository) UpdateNamecardField(ctx context.Context, userID, cardI
 			log.Printf("storage.UpdateNamecardField: Firestore set failed (userID=%s cardID=%s field=%s): %v", userID, cardID, field, err)
 			return false
 		}
+		r.updateCachedCard(userID, cardID, *card)
+		return true
 	}
 
 	r.mu.Lock()
+	if r.memCards == nil {
+		r.memCards = make(map[string]map[string]models.Namecard)
+	}
 	if r.memCards[userID] == nil {
 		r.memCards[userID] = make(map[string]models.Namecard)
 	}
 	r.memCards[userID][cardID] = *card
-	delete(r.cardCache, userID)
+	if entry, ok := r.cardCache[userID]; ok && r.now().Before(entry.expiresAt) {
+		if entry.cards == nil {
+			entry.cards = make(map[string]models.Namecard)
+		}
+		entry.cards[cardID] = *card
+		r.cardCache[userID] = entry
+	}
 	r.mu.Unlock()
 	return true
 }
@@ -509,12 +590,13 @@ func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string
 				failed++
 				continue
 			}
+		} else {
+			r.mu.Lock()
+			if r.memCards[userID] != nil {
+				delete(r.memCards[userID], cid)
+			}
+			r.mu.Unlock()
 		}
-		r.mu.Lock()
-		if r.memCards[userID] != nil {
-			delete(r.memCards[userID], cid)
-		}
-		r.mu.Unlock()
 		deleted++
 	}
 

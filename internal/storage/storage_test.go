@@ -11,6 +11,8 @@ import (
 	"time"
 
 	gcs "cloud.google.com/go/storage"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/kkdai/linebot-namecard-go/internal/config"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
@@ -216,26 +218,30 @@ func TestStoreRepository_RemoveRedundantData_Normalized(t *testing.T) {
 
 // fakeCardStore is an in-memory thread-safe CardStore fake for testing Firestore-backed repository behavior.
 type fakeCardStore struct {
-	mu           sync.Mutex
-	cards        map[string]map[string]models.Namecard
-	migrated     map[string]time.Time
-	getCounts    map[string]int
-	setCounts    map[string]int
-	deleteCounts map[string]int
-	markCounts   map[string]int
-	idSeq        int
-	setErr       error
-	deleteErr    error
+	mu              sync.Mutex
+	cards           map[string]map[string]models.Namecard
+	migrated        map[string]time.Time
+	getCounts       map[string]int
+	getCardCounts   map[string]int
+	setCounts       map[string]int
+	deleteCounts    map[string]int
+	markCounts      map[string]int
+	idSeq           int
+	getUserCardsErr error
+	getCardErr      error
+	setErr          error
+	deleteErr       error
 }
 
 func newFakeCardStore() *fakeCardStore {
 	return &fakeCardStore{
-		cards:        make(map[string]map[string]models.Namecard),
-		migrated:     make(map[string]time.Time),
-		getCounts:    make(map[string]int),
-		setCounts:    make(map[string]int),
-		deleteCounts: make(map[string]int),
-		markCounts:   make(map[string]int),
+		cards:         make(map[string]map[string]models.Namecard),
+		migrated:      make(map[string]time.Time),
+		getCounts:     make(map[string]int),
+		getCardCounts: make(map[string]int),
+		setCounts:     make(map[string]int),
+		deleteCounts:  make(map[string]int),
+		markCounts:    make(map[string]int),
 	}
 }
 
@@ -243,7 +249,25 @@ func (f *fakeCardStore) GetUserCards(_ context.Context, userID string) (map[stri
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.getCounts[userID]++
+	if f.getUserCardsErr != nil {
+		return nil, f.getUserCardsErr
+	}
 	return cloneCardMap(f.cards[userID]), nil
+}
+
+func (f *fakeCardStore) GetCard(_ context.Context, userID, cardID string) (*models.Namecard, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getCardCounts[userID]++
+	if f.getCardErr != nil {
+		return nil, f.getCardErr
+	}
+	c, ok := f.cards[userID][cardID]
+	if !ok {
+		return nil, nil
+	}
+	copied := c
+	return &copied, nil
 }
 
 func (f *fakeCardStore) NewCardID(_ string) string {
@@ -387,31 +411,46 @@ func TestStoreRepository_CacheTTLAndInvalidation(t *testing.T) {
 		t.Errorf("expected user-2 cache to remain valid, got %d Firestore loads", fs.getCounts["user-2"])
 	}
 
-	// 4. UpdateNamecard invalidates cache
-	repo.UpdateNamecard(ctx, "user-1", "c1", models.Namecard{Name: "王大明更新", Company: "Google", Email: "daming@google.com"})
-	_ = repo.GetAllCards(ctx, "user-1")
-	if fs.getCounts["user-1"] != 4 {
-		t.Errorf("expected cache invalidation after UpdateNamecard, got %d Firestore loads", fs.getCounts["user-1"])
+	// 4. UpdateNamecard writes new value back into cardCache (no full reload)
+	if !repo.UpdateNamecard(ctx, "user-1", "c1", models.Namecard{Name: "王大明更新", Company: "Google", Email: "daming@google.com"}) {
+		t.Fatalf("expected UpdateNamecard to succeed")
+	}
+	cardsAfterUpdate := repo.GetAllCards(ctx, "user-1")
+	if fs.getCounts["user-1"] != 3 {
+		t.Errorf("expected UpdateNamecard to update cache in place without Firestore reload, got %d Firestore loads", fs.getCounts["user-1"])
+	}
+	if cardsAfterUpdate["c1"].Name != "王大明更新" {
+		t.Errorf("expected cached card to have updated Name, got %+v", cardsAfterUpdate["c1"])
 	}
 
-	// 5. UpdateNamecardField invalidates cache
-	repo.UpdateNamecardField(ctx, "user-1", "c1", "title", "Staff Engineer")
-	_ = repo.GetAllCards(ctx, "user-1")
-	if fs.getCounts["user-1"] != 5 {
-		t.Errorf("expected cache invalidation after UpdateNamecardField, got %d Firestore loads", fs.getCounts["user-1"])
+	// 5. UpdateNamecardField writes new value back into cardCache (no full reload)
+	if !repo.UpdateNamecardField(ctx, "user-1", "c1", "title", "Staff Engineer") {
+		t.Fatalf("expected UpdateNamecardField to succeed")
+	}
+	cardsAfterField := repo.GetAllCards(ctx, "user-1")
+	if fs.getCounts["user-1"] != 3 {
+		t.Errorf("expected UpdateNamecardField to update cache in place without Firestore reload, got %d Firestore loads", fs.getCounts["user-1"])
+	}
+	if cardsAfterField["c1"].Title != "Staff Engineer" {
+		t.Errorf("expected cached card to have updated Title, got %+v", cardsAfterField["c1"])
 	}
 
-	// 6. UpdateNamecardMemo invalidates cache
-	repo.UpdateNamecardMemo(ctx, "c1", "user-1", "updated memo")
-	_ = repo.GetAllCards(ctx, "user-1")
-	if fs.getCounts["user-1"] != 6 {
-		t.Errorf("expected cache invalidation after UpdateNamecardMemo, got %d Firestore loads", fs.getCounts["user-1"])
+	// 6. UpdateNamecardMemo writes new value back into cardCache (no full reload)
+	if !repo.UpdateNamecardMemo(ctx, "c1", "user-1", "updated memo") {
+		t.Fatalf("expected UpdateNamecardMemo to succeed")
+	}
+	cardsAfterMemo := repo.GetAllCards(ctx, "user-1")
+	if fs.getCounts["user-1"] != 3 {
+		t.Errorf("expected UpdateNamecardMemo to update cache in place without Firestore reload, got %d Firestore loads", fs.getCounts["user-1"])
+	}
+	if cardsAfterMemo["c1"].Memo != "updated memo" {
+		t.Errorf("expected cached card to have updated Memo, got %+v", cardsAfterMemo["c1"])
 	}
 
 	// 7. RemoveRedundantData invalidates cache
 	repo.RemoveRedundantData(ctx, "user-1")
 	_ = repo.GetAllCards(ctx, "user-1")
-	if fs.getCounts["user-1"] != 7 {
+	if fs.getCounts["user-1"] != 4 {
 		t.Errorf("expected cache invalidation after RemoveRedundantData, got %d Firestore loads", fs.getCounts["user-1"])
 	}
 }
@@ -577,24 +616,29 @@ func TestStoreRepository_PrimaryWriteAndDeleteFailures(t *testing.T) {
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	repo.nowFunc = func() time.Time { return now }
 
-	// Prime memCards and TTL cache
+	// Prime TTL cache (memCards must remain nil when primary != nil)
 	if got := len(repo.GetAllCards(ctx, "u1")); got != 1 {
 		t.Fatalf("expected 1 card initially, got %d", got)
 	}
 	if fs.getCounts["u1"] != 1 {
 		t.Fatalf("expected 1 Firestore load, got %d", fs.getCounts["u1"])
 	}
+	repo.mu.RLock()
+	if repo.memCards != nil {
+		t.Errorf("expected memCards to be nil when primary is set")
+	}
+	repo.mu.RUnlock()
 
 	// Inject Firestore write failure
 	fs.setErr = errors.New("firestore write failed")
 
-	// 1. AddNamecard must return "" and leave memCards + cache untouched
+	// 1. AddNamecard must return "" and leave cache untouched
 	if cid := repo.AddNamecard(ctx, models.Namecard{Name: "新名片", Email: "new@example.com"}, "u1"); cid != "" {
 		t.Errorf("expected AddNamecard to return empty string on SetCard error, got %q", cid)
 	}
 	repo.mu.RLock()
-	if len(repo.memCards["u1"]) != 1 {
-		t.Errorf("expected memCards not polluted after failed AddNamecard, got %d cards", len(repo.memCards["u1"]))
+	if repo.memCards != nil {
+		t.Errorf("expected memCards to remain nil after failed AddNamecard")
 	}
 	if _, cached := repo.cardCache["u1"]; !cached {
 		t.Errorf("expected cardCache to remain intact after failed AddNamecard")
@@ -604,14 +648,11 @@ func TestStoreRepository_PrimaryWriteAndDeleteFailures(t *testing.T) {
 		t.Errorf("expected cached 1 card without extra Firestore load, got len=%d loads=%d", len(got), fs.getCounts["u1"])
 	}
 
-	// 2. UpdateNamecard must return false and leave memCards + cache untouched
+	// 2. UpdateNamecard must return false and leave cache untouched
 	if ok := repo.UpdateNamecard(ctx, "u1", "c1", models.Namecard{Name: "被污染的名字", Company: "BadCorp", Email: "bad@example.com"}); ok {
 		t.Errorf("expected UpdateNamecard to return false on SetCard error")
 	}
 	repo.mu.RLock()
-	if repo.memCards["u1"]["c1"].Name != "王大明" {
-		t.Errorf("expected memCards not mutated after failed UpdateNamecard, got %+v", repo.memCards["u1"]["c1"])
-	}
 	if _, cached := repo.cardCache["u1"]; !cached {
 		t.Errorf("expected cardCache to remain intact after failed UpdateNamecard")
 	}
@@ -620,33 +661,23 @@ func TestStoreRepository_PrimaryWriteAndDeleteFailures(t *testing.T) {
 		t.Errorf("expected original cached card after failed UpdateNamecard, got %+v loads=%d", c, fs.getCounts["u1"])
 	}
 
-	// 3. UpdateNamecardField must return false and leave memCards + cache untouched
+	// 3. UpdateNamecardField must return false and leave cache untouched
 	if ok := repo.UpdateNamecardField(ctx, "u1", "c1", "title", "CTO"); ok {
 		t.Errorf("expected UpdateNamecardField to return false on SetCard error")
 	}
-	repo.mu.RLock()
-	if repo.memCards["u1"]["c1"].Title != "工程師" {
-		t.Errorf("expected memCards title unchanged after failed UpdateNamecardField, got %q", repo.memCards["u1"]["c1"].Title)
-	}
-	repo.mu.RUnlock()
 	if c := repo.GetCardByID(ctx, "u1", "c1"); c == nil || c.Title != "工程師" || fs.getCounts["u1"] != 1 {
 		t.Errorf("expected original cached title after failed UpdateNamecardField, got %+v loads=%d", c, fs.getCounts["u1"])
 	}
 
-	// 4. UpdateNamecardMemo must return false and leave memCards + cache untouched
+	// 4. UpdateNamecardMemo must return false and leave cache untouched
 	if ok := repo.UpdateNamecardMemo(ctx, "c1", "u1", "新備忘錄"); ok {
 		t.Errorf("expected UpdateNamecardMemo to return false on SetCard error")
 	}
-	repo.mu.RLock()
-	if repo.memCards["u1"]["c1"].Memo != "初始備忘錄" {
-		t.Errorf("expected memCards memo unchanged after failed UpdateNamecardMemo, got %q", repo.memCards["u1"]["c1"].Memo)
-	}
-	repo.mu.RUnlock()
 	if c := repo.GetCardByID(ctx, "u1", "c1"); c == nil || c.Memo != "初始備忘錄" || fs.getCounts["u1"] != 1 {
 		t.Errorf("expected original cached memo after failed UpdateNamecardMemo, got %+v loads=%d", c, fs.getCounts["u1"])
 	}
 
-	// 5. RemoveRedundantData must not delete from memCards or invalidate cache when DeleteCard fails
+	// 5. RemoveRedundantData must not invalidate cache when DeleteCard fails
 	fs.setErr = nil
 	dupCard := origCard
 	dupCard.CardID = "c2"
@@ -667,8 +698,8 @@ func TestStoreRepository_PrimaryWriteAndDeleteFailures(t *testing.T) {
 	}
 
 	repo.mu.RLock()
-	if len(repo.memCards["u1"]) != 2 {
-		t.Errorf("expected memCards to retain both cards after failed DeleteCard, got %d", len(repo.memCards["u1"]))
+	if repo.memCards != nil {
+		t.Errorf("expected memCards to remain nil when primary is set")
 	}
 	if _, cached := repo.cardCache["u1"]; !cached {
 		t.Errorf("expected cardCache to remain intact when all DeleteCard calls fail")
@@ -776,4 +807,170 @@ func TestUploadQRCodeToStorage_V4SignedURLAndRandomPath(t *testing.T) {
 			t.Errorf("expected SignedURL not to be called after write error")
 		}
 	})
+}
+
+func TestFirestoreCardStore_GetCard(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("NotFound returns (nil, nil)", func(t *testing.T) {
+		store := &FirestoreCardStore{
+			getDoc: func(_ context.Context, _, _ string) (map[string]any, string, error) {
+				return nil, "", status.Error(codes.NotFound, "card not found")
+			},
+		}
+		card, err := store.GetCard(ctx, "u1", "missing")
+		if err != nil || card != nil {
+			t.Fatalf("expected (nil, nil) on codes.NotFound, got (%+v, %v)", card, err)
+		}
+	})
+
+	t.Run("other gRPC error is propagated", func(t *testing.T) {
+		store := &FirestoreCardStore{
+			getDoc: func(_ context.Context, _, _ string) (map[string]any, string, error) {
+				return nil, "", status.Error(codes.Unavailable, "backend unavailable")
+			},
+		}
+		card, err := store.GetCard(ctx, "u1", "c1")
+		if err == nil || card != nil {
+			t.Fatalf("expected error on Unavailable, got (%+v, %v)", card, err)
+		}
+	})
+
+	t.Run("found document returns Namecard with CardID", func(t *testing.T) {
+		store := &FirestoreCardStore{
+			getDoc: func(_ context.Context, _, cardID string) (map[string]any, string, error) {
+				return map[string]any{"name": "王大明", "company": "Google"}, cardID, nil
+			},
+		}
+		card, err := store.GetCard(ctx, "u1", "c1")
+		if err != nil || card == nil || card.CardID != "c1" || card.Name != "王大明" {
+			t.Fatalf("unexpected card result: (%+v, %v)", card, err)
+		}
+	})
+}
+
+func TestStoreRepository_GetCardByIDSingleReadAndUpdateCacheWriteThrough(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeCardStore()
+	fs.cards["u1"] = map[string]models.Namecard{
+		"c1": {CardID: "c1", Name: "王大明", Title: "工程師", Company: "Google", Email: "daming@google.com"},
+		"c2": {CardID: "c2", Name: "陳小美", Title: "PM", Company: "Meta", Email: "amy@meta.com"},
+	}
+
+	repo := NewStoreRepositoryWithStores(fs, nil, nil, "test-bucket")
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	repo.nowFunc = func() time.Time { return now }
+
+	// 1. On cold cache, GetCardByID performs a single-document read (GetCard), never GetUserCards
+	card := repo.GetCardByID(ctx, "u1", "c1")
+	if card == nil || card.Name != "王大明" {
+		t.Fatalf("expected card c1, got %+v", card)
+	}
+	if fs.getCardCounts["u1"] != 1 {
+		t.Errorf("expected 1 single-doc GetCard call, got %d", fs.getCardCounts["u1"])
+	}
+	if fs.getCounts["u1"] != 0 {
+		t.Errorf("expected 0 GetUserCards calls on GetCardByID miss, got %d", fs.getCounts["u1"])
+	}
+
+	// Missing card returns nil via single-doc read
+	if missing := repo.GetCardByID(ctx, "u1", "does-not-exist"); missing != nil {
+		t.Errorf("expected nil for missing card, got %+v", missing)
+	}
+	if fs.getCardCounts["u1"] != 2 || fs.getCounts["u1"] != 0 {
+		t.Errorf("expected 2 GetCard and 0 GetUserCards calls, got getCard=%d getAll=%d", fs.getCardCounts["u1"], fs.getCounts["u1"])
+	}
+
+	// 2. After GetAllCards primes cardCache, GetCardByID hits cache (0 extra reads)
+	all := repo.GetAllCards(ctx, "u1")
+	if len(all) != 2 || fs.getCounts["u1"] != 1 {
+		t.Fatalf("expected 2 cards and 1 GetUserCards call, got len=%d calls=%d", len(all), fs.getCounts["u1"])
+	}
+	cachedCard := repo.GetCardByID(ctx, "u1", "c1")
+	if cachedCard == nil || cachedCard.Name != "王大明" {
+		t.Fatalf("expected cached c1, got %+v", cachedCard)
+	}
+	if fs.getCardCounts["u1"] != 2 || fs.getCounts["u1"] != 1 {
+		t.Errorf("expected cache hit on GetCardByID without Firestore reads, got getCard=%d getAll=%d", fs.getCardCounts["u1"], fs.getCounts["u1"])
+	}
+
+	// 3. UpdateNamecardField writes new value back into cardCache -> immediate GetCardByID sees new value with 0 extra reads
+	if !repo.UpdateNamecardField(ctx, "u1", "c1", "title", "Staff Engineer") {
+		t.Fatalf("expected UpdateNamecardField to succeed")
+	}
+	afterField := repo.GetCardByID(ctx, "u1", "c1")
+	if afterField == nil || afterField.Title != "Staff Engineer" {
+		t.Fatalf("expected updated title in cache, got %+v", afterField)
+	}
+	if fs.getCardCounts["u1"] != 2 || fs.getCounts["u1"] != 1 {
+		t.Errorf("expected 0 extra Firestore reads after UpdateNamecardField + GetCardByID, got getCard=%d getAll=%d", fs.getCardCounts["u1"], fs.getCounts["u1"])
+	}
+
+	// 4. UpdateNamecard writes new value back into cardCache -> immediate GetCardByID sees new value with 0 extra reads
+	if !repo.UpdateNamecard(ctx, "u1", "c1", models.Namecard{
+		Name:    "王大明 David",
+		Title:   "Principal Engineer",
+		Company: "Google Taiwan",
+		Email:   "daming@google.com",
+	}) {
+		t.Fatalf("expected UpdateNamecard to succeed")
+	}
+	afterUpdate := repo.GetCardByID(ctx, "u1", "c1")
+	if afterUpdate == nil || afterUpdate.Name != "王大明 David" || afterUpdate.Title != "Principal Engineer" {
+		t.Fatalf("expected updated card in cache, got %+v", afterUpdate)
+	}
+	if fs.getCardCounts["u1"] != 2 || fs.getCounts["u1"] != 1 {
+		t.Errorf("expected 0 extra Firestore reads after UpdateNamecard + GetCardByID, got getCard=%d getAll=%d", fs.getCardCounts["u1"], fs.getCounts["u1"])
+	}
+}
+
+func TestStoreRepository_NoMemCardsWhenPrimarySetAndNoStaleFallbackOnReadError(t *testing.T) {
+	ctx := context.Background()
+	fs := newFakeCardStore()
+	fs.cards["u1"] = map[string]models.Namecard{
+		"c1": {CardID: "c1", Name: "王大明", Company: "Google", Email: "daming@google.com"},
+	}
+
+	repo := NewStoreRepositoryWithStores(fs, nil, nil, "test-bucket")
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	repo.nowFunc = func() time.Time { return now }
+
+	// Populate cardCache via GetAllCards and add another card
+	if got := len(repo.GetAllCards(ctx, "u1")); got != 1 {
+		t.Fatalf("expected 1 card, got %d", got)
+	}
+	if cid := repo.AddNamecard(ctx, models.Namecard{CardID: "c2", Name: "陳小美", Email: "amy@meta.com"}, "u1"); cid != "c2" {
+		t.Fatalf("expected AddNamecard to return c2, got %q", cid)
+	}
+	if got := len(repo.GetAllCards(ctx, "u1")); got != 2 {
+		t.Fatalf("expected 2 cards, got %d", got)
+	}
+
+	// Verify memCards is never allocated or populated when primary != nil
+	repo.mu.RLock()
+	if repo.memCards != nil {
+		t.Errorf("expected memCards to be nil when primary is set, got %+v", repo.memCards)
+	}
+	repo.mu.RUnlock()
+
+	// Expire cache and inject Firestore read failure: must return empty map (not stale memCards)
+	now = now.Add(DefaultCacheTTL + time.Second)
+	fs.getUserCardsErr = errors.New("firestore read unavailable")
+	cardsOnErr := repo.GetAllCards(ctx, "u1")
+	if len(cardsOnErr) != 0 {
+		t.Errorf("expected empty map on Firestore GetUserCards error (no stale memCards fallback), got %+v", cardsOnErr)
+	}
+
+	// Single-card read error returns nil
+	fs.getCardErr = errors.New("firestore get unavailable")
+	if c := repo.GetCardByID(ctx, "u1", "c1"); c != nil {
+		t.Errorf("expected nil on Firestore GetCard error, got %+v", c)
+	}
+
+	// Recovery: clearing error should load fresh cards because error result was not cached
+	fs.getUserCardsErr = nil
+	fs.getCardErr = nil
+	if got := len(repo.GetAllCards(ctx, "u1")); got != 2 {
+		t.Errorf("expected 2 cards after Firestore recovers, got %d", got)
+	}
 }

@@ -32,6 +32,15 @@ func (f *fakePrimaryStore) GetUserCards(_ context.Context, userID string) (map[s
 	return out, nil
 }
 
+func (f *fakePrimaryStore) GetCard(_ context.Context, userID, cardID string) (*models.Namecard, error) {
+	c, ok := f.cards[userID][cardID]
+	if !ok {
+		return nil, nil
+	}
+	copied := c
+	return &copied, nil
+}
+
 func (f *fakePrimaryStore) NewCardID(_ string) string {
 	f.seq++
 	return fmt.Sprintf("fs-%d", f.seq)

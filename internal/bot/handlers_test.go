@@ -1065,6 +1065,17 @@ func (f *failingCardStore) GetUserCards(_ context.Context, userID string) (map[s
 	return out, nil
 }
 
+func (f *failingCardStore) GetCard(_ context.Context, userID, cardID string) (*models.Namecard, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.cards[userID][cardID]
+	if !ok {
+		return nil, nil
+	}
+	copied := c
+	return &copied, nil
+}
+
 func (f *failingCardStore) NewCardID(_ string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

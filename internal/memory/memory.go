@@ -12,6 +12,8 @@ import (
 	"cloud.google.com/go/firestore"
 	"google.golang.org/adk/memory"
 	"google.golang.org/adk/session"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/kkdai/linebot-namecard-go/internal/config"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
@@ -28,6 +30,7 @@ type DocumentStore interface {
 // FirestoreDocStore implements DocumentStore backed by Google Cloud Firestore.
 type FirestoreDocStore struct {
 	Client *firestore.Client
+	getDoc func(ctx context.Context, collection, docID string) (map[string]any, error)
 }
 
 func NewFirestoreDocStore(client *firestore.Client) *FirestoreDocStore {
@@ -46,14 +49,32 @@ func (f *FirestoreDocStore) SaveDoc(ctx context.Context, collection, docID strin
 }
 
 func (f *FirestoreDocStore) LoadDoc(ctx context.Context, collection, docID string) (map[string]any, error) {
-	if f == nil || f.Client == nil {
+	if f == nil {
 		return nil, nil
 	}
-	snap, err := f.Client.Collection(collection).Doc(docID).Get(ctx)
+	var (
+		data map[string]any
+		err  error
+	)
+	if f.getDoc != nil {
+		data, err = f.getDoc(ctx, collection, docID)
+	} else {
+		if f.Client == nil {
+			return nil, nil
+		}
+		var snap *firestore.DocumentSnapshot
+		snap, err = f.Client.Collection(collection).Doc(docID).Get(ctx)
+		if err == nil && snap != nil && snap.Exists() {
+			data = snap.Data()
+		}
+	}
 	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, nil
+		}
 		return nil, err
 	}
-	return snap.Data(), nil
+	return data, nil
 }
 
 func (f *FirestoreDocStore) DeleteDoc(ctx context.Context, collection, docID string) error {
@@ -83,22 +104,47 @@ func (f *FirestoreDocStore) ListDocs(ctx context.Context, collection string) (ma
 // 1. Shared UserStateStore (Shared In-Memory Cache + Firestore Persistence)
 // ============================================================================
 
+// DefaultNegativeCacheTTL is the default TTL for caching the absence of a user interaction state.
+const DefaultNegativeCacheTTL = 60 * time.Second
+
 // UserStateStore manages per-user multi-step interaction states (e.g., pending backside confirm,
 // awaiting backside image, adding memo, editing field, pending update confirmation)
 // in shared memory and persists them to Firestore.
 type UserStateStore struct {
-	mu      sync.RWMutex
-	cache   map[string]models.UserState
-	store   DocumentStore
-	NowFunc func() float64
+	mu               sync.RWMutex
+	cache            map[string]models.UserState
+	negCache         map[string]float64 // userID -> expiry Unix timestamp (seconds)
+	NegativeCacheTTL time.Duration
+	store            DocumentStore
+	NowFunc          func() float64
 }
 
 // NewUserStateStore creates a shared UserStateStore backed by memory and optional Firestore DocumentStore.
 func NewUserStateStore(store DocumentStore) *UserStateStore {
 	return &UserStateStore{
-		cache: make(map[string]models.UserState),
-		store: store,
+		cache:            make(map[string]models.UserState),
+		negCache:         make(map[string]float64),
+		NegativeCacheTTL: DefaultNegativeCacheTTL,
+		store:            store,
 	}
+}
+
+func (s *UserStateStore) negativeCacheTTLSeconds() float64 {
+	if s == nil || s.NegativeCacheTTL <= 0 {
+		return 0
+	}
+	return s.NegativeCacheTTL.Seconds()
+}
+
+func (s *UserStateStore) setNegativeCacheLocked(userID string, now float64) {
+	ttl := s.negativeCacheTTLSeconds()
+	if ttl <= 0 {
+		return
+	}
+	if s.negCache == nil {
+		s.negCache = make(map[string]float64)
+	}
+	s.negCache[userID] = now + ttl
 }
 
 // Now returns the current Unix timestamp in seconds using NowFunc if set, or time.Now otherwise.
@@ -118,6 +164,7 @@ func (s *UserStateStore) deleteIfExpired(ctx context.Context, userID string, now
 	s.mu.Lock()
 	if cur, exists := s.cache[userID]; exists && isStateExpired(cur, now) {
 		delete(s.cache, userID)
+		s.setNegativeCacheLocked(userID, now)
 		deleted = true
 	}
 	s.mu.Unlock()
@@ -136,6 +183,7 @@ func (s *UserStateStore) Get(ctx context.Context, userID string) (models.UserSta
 
 	s.mu.RLock()
 	st, ok := s.cache[userID]
+	negExp, negOk := s.negCache[userID]
 	s.mu.RUnlock()
 	if ok {
 		if isStateExpired(st, now) {
@@ -144,28 +192,41 @@ func (s *UserStateStore) Get(ctx context.Context, userID string) (models.UserSta
 		}
 		return st, true
 	}
+	if negOk && negExp > now {
+		return models.UserState{}, false
+	}
 
 	if s.store != nil {
 		data, err := s.store.LoadDoc(ctx, config.FirestoreUserStateCollection, userID)
 		if err != nil {
 			log.Printf("memory.UserStateStore.Get: LoadDoc failed (userID=%s): %v", userID, err)
-		} else if len(data) > 0 {
+			return models.UserState{}, false
+		}
+		if len(data) > 0 {
 			if rawJSON, ok := data["payload_json"].(string); ok && rawJSON != "" {
 				var loaded models.UserState
 				if err := json.Unmarshal([]byte(rawJSON), &loaded); err != nil {
 					log.Printf("memory.UserStateStore.Get: unmarshal failed (userID=%s): %v", userID, err)
-				} else if loaded.Action != "" {
+					return models.UserState{}, false
+				}
+				if loaded.Action != "" {
 					if isStateExpired(loaded, now) {
 						s.Delete(ctx, userID)
 						return models.UserState{}, false
 					}
 					s.mu.Lock()
 					s.cache[userID] = loaded
+					delete(s.negCache, userID)
 					s.mu.Unlock()
 					return loaded, true
 				}
 			}
 		}
+		s.mu.Lock()
+		if _, exists := s.cache[userID]; !exists {
+			s.setNegativeCacheLocked(userID, now)
+		}
+		s.mu.Unlock()
 	}
 	return models.UserState{}, false
 }
@@ -174,6 +235,7 @@ func (s *UserStateStore) Get(ctx context.Context, userID string) (models.UserSta
 func (s *UserStateStore) Set(ctx context.Context, userID string, state models.UserState) {
 	s.mu.Lock()
 	s.cache[userID] = state
+	delete(s.negCache, userID)
 	s.mu.Unlock()
 
 	if s.store != nil {
@@ -196,8 +258,10 @@ func (s *UserStateStore) Set(ctx context.Context, userID string, state models.Us
 
 // Delete removes the user's state from shared memory and Firestore.
 func (s *UserStateStore) Delete(ctx context.Context, userID string) {
+	now := s.Now()
 	s.mu.Lock()
 	delete(s.cache, userID)
+	s.setNegativeCacheLocked(userID, now)
 	s.mu.Unlock()
 
 	if s.store != nil {
@@ -212,6 +276,7 @@ func (s *UserStateStore) ClearAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cache = make(map[string]models.UserState)
+	s.negCache = make(map[string]float64)
 }
 
 // SweepExpiredStates removes all expired states (including legacy states with ExpiresAt <= 0) from shared memory and Firestore.
@@ -223,6 +288,11 @@ func (s *UserStateStore) SweepExpiredStates(ctx context.Context, now float64) {
 		if isStateExpired(st, now) {
 			delete(s.cache, uid)
 			expiredUsers = append(expiredUsers, uid)
+		}
+	}
+	for uid, exp := range s.negCache {
+		if exp <= now {
+			delete(s.negCache, uid)
 		}
 	}
 	s.mu.Unlock()

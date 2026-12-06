@@ -9,6 +9,8 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"firebase.google.com/go/v4/db"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/kkdai/linebot-namecard-go/internal/config"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
@@ -20,6 +22,7 @@ const rtdbMigratedAtField = "rtdb_migrated_at"
 // and per-user RTDB migration markers.
 type CardStore interface {
 	GetUserCards(ctx context.Context, userID string) (map[string]models.Namecard, error)
+	GetCard(ctx context.Context, userID, cardID string) (*models.Namecard, error)
 	NewCardID(userID string) string
 	SetCard(ctx context.Context, userID, cardID string, card models.Namecard) error
 	DeleteCard(ctx context.Context, userID, cardID string) error
@@ -37,6 +40,7 @@ type LegacyCardReader interface {
 // FirestoreCardStore implements CardStore backed by Google Cloud Firestore.
 type FirestoreCardStore struct {
 	client *firestore.Client
+	getDoc func(ctx context.Context, userID, cardID string) (map[string]any, string, error)
 }
 
 // NewFirestoreCardStore wraps a *firestore.Client as a CardStore.
@@ -67,6 +71,40 @@ func (f *FirestoreCardStore) GetUserCards(ctx context.Context, userID string) (m
 		res[s.Ref.ID] = card
 	}
 	return res, nil
+}
+
+func (f *FirestoreCardStore) GetCard(ctx context.Context, userID, cardID string) (*models.Namecard, error) {
+	var (
+		data map[string]any
+		id   string
+		err  error
+	)
+	if f.getDoc != nil {
+		data, id, err = f.getDoc(ctx, userID, cardID)
+	} else {
+		var snap *firestore.DocumentSnapshot
+		snap, err = f.cardsCol(userID).Doc(cardID).Get(ctx)
+		if err == nil && snap != nil && snap.Exists() {
+			data = snap.Data()
+			id = snap.Ref.ID
+		}
+	}
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if data == nil {
+		return nil, nil
+	}
+	card := models.NamecardFromMap(data)
+	if id != "" {
+		card.CardID = id
+	} else {
+		card.CardID = cardID
+	}
+	return &card, nil
 }
 
 func (f *FirestoreCardStore) NewCardID(userID string) string {
