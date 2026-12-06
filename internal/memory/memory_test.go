@@ -281,7 +281,7 @@ func TestFirestoreSessionService_BoundedPersistenceAndAtomicFunctionPairs(t *tes
 			{
 				InvocationID: invID,
 				Author:       "user",
-				LLMResponse: session.NewEventWithContext(ctx, invID).LLMResponse,
+				LLMResponse:  session.NewEventWithContext(ctx, invID).LLMResponse,
 			},
 			session.NewEventWithContext(ctx, invID),
 			session.NewEventWithContext(ctx, invID),

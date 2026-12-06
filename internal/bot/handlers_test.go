@@ -1619,5 +1619,3 @@ func TestRemoveFlow_ConfirmationAndCancel(t *testing.T) {
 		}
 	})
 }
-
-

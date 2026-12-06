@@ -503,8 +503,8 @@ func (s *spyMemoryService) SearchMemory(_ context.Context, _ *memory.SearchReque
 }
 
 type historyRecordingModel struct {
-	mu           sync.Mutex
-	contentLens  []int
+	mu          sync.Mutex
+	contentLens []int
 }
 
 func (m *historyRecordingModel) Name() string { return "mock-history-model" }

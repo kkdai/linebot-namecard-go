@@ -27,11 +27,11 @@ import (
 
 // ReplyMessage represents a unified outbound message (Text, Image, or Flex) for LINE Messaging API and unit testing.
 type ReplyMessage struct {
-	Type       string                      `json:"type"` // "text", "image", "flex"
-	Text       string                      `json:"text,omitempty"`
-	ImageURL   string                      `json:"imageUrl,omitempty"`
-	Flex       *flex.FlexPayload           `json:"flex,omitempty"`
-	QuickReply *messaging_api.QuickReply   `json:"quickReply,omitempty"`
+	Type       string                    `json:"type"` // "text", "image", "flex"
+	Text       string                    `json:"text,omitempty"`
+	ImageURL   string                    `json:"imageUrl,omitempty"`
+	Flex       *flex.FlexPayload         `json:"flex,omitempty"`
+	QuickReply *messaging_api.QuickReply `json:"quickReply,omitempty"`
 }
 
 // LineMessenger abstracts LINE Messaging API calls for production and unit tests.

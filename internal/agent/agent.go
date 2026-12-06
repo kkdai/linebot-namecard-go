@@ -23,7 +23,7 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/kkdai/linebot-namecard-go/internal/config"
-	 internalmem "github.com/kkdai/linebot-namecard-go/internal/memory"
+	internalmem "github.com/kkdai/linebot-namecard-go/internal/memory"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
 	"github.com/kkdai/linebot-namecard-go/internal/storage"
 )

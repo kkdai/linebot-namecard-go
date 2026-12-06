@@ -50,11 +50,11 @@ func (s *stubLineMessenger) ShowLoadingAnimation(_ context.Context, _ string, _ 
 }
 
 type stubVisionClient struct {
-	mu          sync.Mutex
-	singleCall  int
-	mergeCall   int
-	mergeJSON   string
-	singleHook  func(ctx context.Context)
+	mu         sync.Mutex
+	singleCall int
+	mergeCall  int
+	mergeJSON  string
+	singleHook func(ctx context.Context)
 }
 
 func (v *stubVisionClient) GenerateJSONFromImage(ctx context.Context, _ []byte, _ string) (string, error) {
