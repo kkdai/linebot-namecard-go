@@ -96,3 +96,40 @@ gcloud run deploy YOUR_NEW_CLOUD_RUN_SERVICE \
   --allow-unauthenticated \
   --set-env-vars "ChannelSecret=YOUR_CHANNEL_SECRET,ChannelAccessToken=YOUR_CHANNEL_ACCESS_TOKEN,PROJECT_ID=YOUR_GCP_PROJECT_ID,LOCATION=global,FIREBASE_URL=YOUR_FIREBASE_URL,FIREBASE_STORAGE_BUCKET=YOUR_STORAGE_BUCKET"
 ```
+
+### QR Code V4 Signed URL 所需 IAM 權限
+
+聯絡人 QR Code 上傳至 Cloud Storage 時不再開放公開 ACL（相容 Uniform Bucket-Level Access），改為產生 1 小時有效的 **V4 Signed URL**。在 Cloud Run 上使用預設 Service Account（ADC）簽章時，需確保執行 Service Account 具備 `iam.serviceAccounts.signBlob` 權限（即 `roles/iam.serviceAccountTokenCreator`）：
+
+```bash
+gcloud iam service-accounts add-iam-policy-binding YOUR_RUN_SERVICE_ACCOUNT \
+  --member="serviceAccount:YOUR_RUN_SERVICE_ACCOUNT" \
+  --role="roles/iam.serviceAccountTokenCreator" \
+  --project=YOUR_GCP_PROJECT_ID
+```
+
+若缺少此權限，伺服器會在 log 記錄簽章失敗細節，並回覆使用者無法產生 QR Code 的友善提示，不會降級為公開檔案。
+
+### QR Code 暫存檔自動清理（GCS Lifecycle 規則）
+
+每次產生 QR Code 都會寫入帶隨機 UUID 的物件路徑（`qrcodes/{userID}/{cardID}-{uuid}.png`），建議在 Cloud Storage Bucket 設定 Lifecycle 規則，自動刪除超過 1 天的 `qrcodes/` 暫存檔以避免物件無限累積：
+
+```json
+{
+  "rule": [
+    {
+      "action": { "type": "Delete" },
+      "condition": {
+        "age": 1,
+        "matchesPrefix": ["qrcodes/"]
+      }
+    }
+  ]
+}
+```
+
+將上述內容存為 `lifecycle.json` 後套用至 Bucket：
+
+```bash
+gcloud storage buckets update gs://YOUR_STORAGE_BUCKET --lifecycle-file=lifecycle.json
+```

@@ -2,9 +2,12 @@ package flex
 
 import (
 	"encoding/json"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/line/line-bot-sdk-go/v8/linebot/messaging_api"
 )
 
 var sampleCardObj = map[string]string{
@@ -156,5 +159,81 @@ func TestNamecardFlexMsgActions(t *testing.T) {
 	lineFlex, err := msg.ToLineFlexMessage(GetQuickReplyItems())
 	if err != nil || lineFlex == nil {
 		t.Fatalf("expected valid LINE SDK FlexMessage conversion, got err=%v", err)
+	}
+}
+
+func TestPostbackData_URLValuesEncoded(t *testing.T) {
+	trickyID := "card&action=evil=1 2%3"
+
+	// 1. Namecard Flex Message
+	cardFlex := GetNamecardFlexMsg(sampleCardObj, trickyID)
+	for _, a := range collectActions(cardFlex.Contents) {
+		if a["type"] != "postback" {
+			continue
+		}
+		raw, _ := a["data"].(string)
+		parsed, err := url.ParseQuery(raw)
+		if err != nil {
+			t.Fatalf("ParseQuery(%q) failed: %v", raw, err)
+		}
+		if got := parsed.Get("card_id"); got != trickyID {
+			t.Errorf("postback %q: card_id = %q, want %q", raw, got, trickyID)
+		}
+		if len(parsed["action"]) != 1 || parsed.Get("action") == "evil=1 2%3" {
+			t.Errorf("postback %q: injected action parameter: %v", raw, parsed["action"])
+		}
+	}
+
+	// 2. Edit Options Flex Message
+	editFlex := GetEditOptionsFlexMsg(trickyID, "王大明")
+	for _, a := range collectActions(editFlex.Contents) {
+		if a["type"] != "postback" {
+			continue
+		}
+		raw, _ := a["data"].(string)
+		parsed, err := url.ParseQuery(raw)
+		if err != nil {
+			t.Fatalf("ParseQuery(%q) failed: %v", raw, err)
+		}
+		if got := parsed.Get("card_id"); got != trickyID {
+			t.Errorf("edit_field postback %q: card_id = %q, want %q", raw, got, trickyID)
+		}
+		if parsed.Get("action") != "edit_field" {
+			t.Errorf("edit_field postback %q: action = %q", raw, parsed.Get("action"))
+		}
+	}
+
+	// 3. Disambiguation List Flex Message
+	listCard := map[string]string{"card_id": trickyID, "name": "王大明", "company": "測試公司"}
+	listFlex := GetNamecardListFlexMsg([]map[string]string{listCard}, "搜尋結果")
+	for _, a := range collectActions(listFlex.Contents) {
+		if a["type"] != "postback" {
+			continue
+		}
+		raw, _ := a["data"].(string)
+		parsed, err := url.ParseQuery(raw)
+		if err != nil {
+			t.Fatalf("ParseQuery(%q) failed: %v", raw, err)
+		}
+		if got := parsed.Get("card_id"); got != trickyID {
+			t.Errorf("show_card postback %q: card_id = %q, want %q", raw, got, trickyID)
+		}
+	}
+
+	// 4. Saved Card QuickReply
+	qr := GetSavedCardQuickReply(trickyID)
+	firstAction, ok := qr.Items[0].Action.(*messaging_api.PostbackAction)
+	if !ok {
+		t.Fatalf("expected PostbackAction in GetSavedCardQuickReply")
+	}
+	parsed, err := url.ParseQuery(firstAction.Data)
+	if err != nil || parsed.Get("card_id") != trickyID || parsed.Get("action") != "add_backside" {
+		t.Errorf("unexpected quick reply postback data %q (parsed=%v err=%v)", firstAction.Data, parsed, err)
+	}
+
+	// 5. Confirm Remove QuickReply
+	rmQR := GetConfirmRemoveQuickReply()
+	if rmQR == nil || len(rmQR.Items) != 2 {
+		t.Fatalf("expected 2 items in GetConfirmRemoveQuickReply, got %+v", rmQR)
 	}
 }

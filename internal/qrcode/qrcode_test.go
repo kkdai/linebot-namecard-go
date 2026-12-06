@@ -57,3 +57,39 @@ func TestGenerateVCardQRCode(t *testing.T) {
 		t.Errorf("expected valid PNG header")
 	}
 }
+
+func TestGenerateVCardString_EscapesAllFields(t *testing.T) {
+	data := map[string]string{
+		"name":    "王;大,明\\A\nBEGIN:VCARD",
+		"title":   "VP, Eng;Lead\\1\r\nInject",
+		"company": "Acme;Corp,Inc\\TW\nLine2",
+		"phone":   "0912-345-678\nNOTE:forged",
+		"email":   "a;b,c\\d@example.com\nX-EVIL:1",
+		"address": "台北市;信義區,101號\\3F\nTaiwan",
+		"memo":    "Line1\\path\r\nLine2,a;b",
+	}
+
+	vcard := GenerateVCardString(data)
+
+	expected := []string{
+		`FN:王\;大\,明\\A\nBEGIN:VCARD`,
+		`N:王\;大\,明\\A\nBEGIN:VCARD;;;`,
+		`ORG:Acme\;Corp\,Inc\\TW\nLine2`,
+		`TITLE:VP\, Eng\;Lead\\1\nInject`,
+		`TEL;TYPE=WORK,VOICE:0912345678\nNOTE:forged`,
+		`EMAIL;TYPE=WORK:a\;b\,c\\d@example.com\nX-EVIL:1`,
+		`ADR;TYPE=WORK:;;台北市\;信義區\,101號\\3F\nTaiwan;;;;`,
+		`NOTE:Line1\\path\nLine2\,a\;b`,
+	}
+	for _, exp := range expected {
+		if !strings.Contains(vcard, exp) {
+			t.Errorf("expected vCard to contain %q, got:\n%s", exp, vcard)
+		}
+	}
+
+	// Ensure no injected property lines exist (only the 11 expected lines)
+	lines := strings.Split(vcard, "\n")
+	if len(lines) != 11 {
+		t.Errorf("expected exactly 11 vCard lines (no newline injection), got %d:\n%s", len(lines), vcard)
+	}
+}

@@ -17,6 +17,14 @@ const (
 	MaxShareURLLength = 1000
 )
 
+func encodePostbackData(params map[string]string) string {
+	v := url.Values{}
+	for k, val := range params {
+		v.Set(k, val)
+	}
+	return v.Encode()
+}
+
 // FlexPayload wraps a LINE Flex Message along with its raw dictionary representation for inspection/testing.
 type FlexPayload struct {
 	AltText  string         `json:"altText"`
@@ -155,7 +163,7 @@ func buildContactActionButtons(cardData map[string]string, cardID string) []map[
 			"action": map[string]any{
 				"type":        "postback",
 				"label":       "✉️ Email",
-				"data":        fmt.Sprintf("action=send_email&card_id=%s", cardID),
+				"data":        encodePostbackData(map[string]string{"action": "send_email", "card_id": cardID}),
 				"displayText": "我想寄 Email 給這位聯絡人",
 			},
 			"flex": 1,
@@ -269,7 +277,7 @@ func GetNamecardFlexMsg(cardData map[string]string, cardID string) FlexPayload {
 							"action": map[string]any{
 								"type":        "postback",
 								"label":       "新增/修改記事",
-								"data":        fmt.Sprintf("action=add_memo&card_id=%s", cardID),
+								"data":        encodePostbackData(map[string]string{"action": "add_memo", "card_id": cardID}),
 								"displayText": fmt.Sprintf("我想為 %s 新增記事", name),
 							},
 							"flex": 1,
@@ -281,7 +289,7 @@ func GetNamecardFlexMsg(cardData map[string]string, cardID string) FlexPayload {
 							"action": map[string]any{
 								"type":        "postback",
 								"label":       "編輯資料",
-								"data":        fmt.Sprintf("action=edit_card&card_id=%s", cardID),
+								"data":        encodePostbackData(map[string]string{"action": "edit_card", "card_id": cardID}),
 								"displayText": fmt.Sprintf("我想編輯 %s 的名片", name),
 							},
 							"flex": 1,
@@ -301,7 +309,7 @@ func GetNamecardFlexMsg(cardData map[string]string, cardID string) FlexPayload {
 					"action": map[string]any{
 						"type":        "postback",
 						"label":       "📸 補拍背面",
-						"data":        fmt.Sprintf("action=add_backside&card_id=%s", cardID),
+						"data":        encodePostbackData(map[string]string{"action": "add_backside", "card_id": cardID}),
 						"displayText": fmt.Sprintf("我想為 %s 補拍背面", name),
 					},
 					"margin": "sm",
@@ -313,7 +321,7 @@ func GetNamecardFlexMsg(cardData map[string]string, cardID string) FlexPayload {
 					"action": map[string]any{
 						"type":        "postback",
 						"label":       "📥 加入通訊錄",
-						"data":        fmt.Sprintf("action=download_contact&card_id=%s", cardID),
+						"data":        encodePostbackData(map[string]string{"action": "download_contact", "card_id": cardID}),
 						"displayText": fmt.Sprintf("下載 %s 的聯絡人資訊", name),
 					},
 					"margin": "sm",
@@ -355,7 +363,7 @@ func GetEditOptionsFlexMsg(cardID, cardName string) FlexPayload {
 			"action": map[string]any{
 				"type":        "postback",
 				"label":       f.label,
-				"data":        fmt.Sprintf("action=edit_field&card_id=%s&field=%s", cardID, f.key),
+				"data":        encodePostbackData(map[string]string{"action": "edit_field", "card_id": cardID, "field": f.key}),
 				"displayText": fmt.Sprintf("我想修改 %s 的 %s", cardName, f.label),
 			},
 			"style":  "primary",
@@ -423,7 +431,7 @@ func GetNamecardListFlexMsg(cards []map[string]string, titleText string) FlexPay
 			"action": map[string]any{
 				"type":        "postback",
 				"label":       fmt.Sprintf("顯示 %s", name),
-				"data":        fmt.Sprintf("action=show_card&card_id=%s", cardID),
+				"data":        encodePostbackData(map[string]string{"action": "show_card", "card_id": cardID}),
 				"displayText": fmt.Sprintf("我想看 %s 的名片", name),
 			},
 			"contents": []map[string]any{
@@ -579,25 +587,25 @@ func GetQuickReplyItems() *messaging_api.QuickReply {
 			{
 				Action: &messaging_api.PostbackAction{
 					Label: "📊 統計",
-					Data:  "action=show_stats",
+					Data:  encodePostbackData(map[string]string{"action": "show_stats"}),
 				},
 			},
 			{
 				Action: &messaging_api.PostbackAction{
 					Label: "📋 列表",
-					Data:  "action=show_list",
+					Data:  encodePostbackData(map[string]string{"action": "show_list"}),
 				},
 			},
 			{
 				Action: &messaging_api.PostbackAction{
 					Label: "🧪 測試",
-					Data:  "action=show_test",
+					Data:  encodePostbackData(map[string]string{"action": "show_test"}),
 				},
 			},
 			{
 				Action: &messaging_api.PostbackAction{
 					Label: "ℹ️ 說明",
-					Data:  "action=show_help",
+					Data:  encodePostbackData(map[string]string{"action": "show_help"}),
 				},
 			},
 		},
@@ -611,7 +619,7 @@ func GetSavedCardQuickReply(cardID string) *messaging_api.QuickReply {
 	items = append(items, messaging_api.QuickReplyItem{
 		Action: &messaging_api.PostbackAction{
 			Label:       "📸 補拍背面",
-			Data:        fmt.Sprintf("action=add_backside&card_id=%s", cardID),
+			Data:        encodePostbackData(map[string]string{"action": "add_backside", "card_id": cardID}),
 			DisplayText: "📸 補拍背面",
 		},
 	})
@@ -626,8 +634,30 @@ func GetCancelBacksideQuickReply() *messaging_api.QuickReply {
 			{
 				Action: &messaging_api.PostbackAction{
 					Label:       "取消",
-					Data:        "action=cancel_backside",
+					Data:        encodePostbackData(map[string]string{"action": "cancel_backside"}),
 					DisplayText: "取消補拍背面",
+				},
+			},
+		},
+	}
+}
+
+// GetConfirmRemoveQuickReply returns QuickReply items to confirm or cancel removing duplicate namecards.
+func GetConfirmRemoveQuickReply() *messaging_api.QuickReply {
+	return &messaging_api.QuickReply{
+		Items: []messaging_api.QuickReplyItem{
+			{
+				Action: &messaging_api.PostbackAction{
+					Label:       "✅ 確認刪除",
+					Data:        encodePostbackData(map[string]string{"action": "confirm_remove"}),
+					DisplayText: "確認刪除重複名片",
+				},
+			},
+			{
+				Action: &messaging_api.PostbackAction{
+					Label:       "❌ 取消",
+					Data:        encodePostbackData(map[string]string{"action": "cancel_remove"}),
+					DisplayText: "取消刪除",
 				},
 			},
 		},

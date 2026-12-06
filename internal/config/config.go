@@ -25,6 +25,7 @@ const (
 	GeminiTotalBudgetSeconds       = 45
 	GeminiMaxRetries               = 2
 	ShutdownBudgetSeconds          = 9
+	QRCodeSignedURLTTLSeconds      = 3600
 	ADKSessionIdleTimeoutSeconds   = 1800
 	ADKSessionMaxEvents            = 40
 	ADKSessionMaxPayloadBytes      = 256 * 1024

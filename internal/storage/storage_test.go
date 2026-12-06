@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	gcs "cloud.google.com/go/storage"
+
+	"github.com/kkdai/linebot-namecard-go/internal/config"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
 )
 
@@ -657,7 +661,10 @@ func TestStoreRepository_PrimaryWriteAndDeleteFailures(t *testing.T) {
 	loadsBeforeDelete := fs.getCounts["u1"]
 
 	fs.deleteErr = errors.New("firestore delete failed")
-	repo.RemoveRedundantData(ctx, "u1")
+	deleted, failed := repo.RemoveRedundantData(ctx, "u1")
+	if deleted != 0 || failed != 1 {
+		t.Errorf("expected RemoveRedundantData to report deleted=0 failed=1, got deleted=%d failed=%d", deleted, failed)
+	}
 
 	repo.mu.RLock()
 	if len(repo.memCards["u1"]) != 2 {
@@ -670,4 +677,103 @@ func TestStoreRepository_PrimaryWriteAndDeleteFailures(t *testing.T) {
 	if got := len(repo.GetAllCards(ctx, "u1")); got != 2 || fs.getCounts["u1"] != loadsBeforeDelete {
 		t.Errorf("expected 2 cached cards without extra Firestore load after failed RemoveRedundantData, got len=%d loads=%d (want %d)", got, fs.getCounts["u1"], loadsBeforeDelete)
 	}
+}
+
+type fakeQRObjectStore struct {
+	writtenBlobs []string
+	lastOpts     *gcs.SignedURLOptions
+	writeErr     error
+	signErr      error
+	signedURL    string
+}
+
+func (f *fakeQRObjectStore) WritePNG(_ context.Context, blobName string, _ []byte) error {
+	if f.writeErr != nil {
+		return f.writeErr
+	}
+	f.writtenBlobs = append(f.writtenBlobs, blobName)
+	return nil
+}
+
+func (f *fakeQRObjectStore) SignedURL(_ string, opts *gcs.SignedURLOptions) (string, error) {
+	f.lastOpts = opts
+	if f.signErr != nil {
+		return "", f.signErr
+	}
+	return f.signedURL, nil
+}
+
+func TestUploadQRCodeToStorage_V4SignedURLAndRandomPath(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	t.Run("uploads to random path and returns V4 Signed URL with 1h expiry", func(t *testing.T) {
+		qrStore := &fakeQRObjectStore{
+			signedURL: "https://storage.googleapis.com/bucket/qrcodes/u1/c1-rand.png?X-Goog-Algorithm=GOOG4-RSA-SHA256",
+		}
+		repo := NewStoreRepository(nil, nil, nil, "test-bucket")
+		repo.qrStore = qrStore
+		repo.nowFunc = func() time.Time { return fixedNow }
+
+		url1 := repo.UploadQRCodeToStorage(ctx, []byte("png1"), "u1", "c1")
+		url2 := repo.UploadQRCodeToStorage(ctx, []byte("png2"), "u1", "c1")
+
+		if url1 != qrStore.signedURL || url2 != qrStore.signedURL {
+			t.Fatalf("expected signed URL %q, got %q and %q", qrStore.signedURL, url1, url2)
+		}
+		if len(qrStore.writtenBlobs) != 2 {
+			t.Fatalf("expected 2 uploads, got %d", len(qrStore.writtenBlobs))
+		}
+		if qrStore.writtenBlobs[0] == qrStore.writtenBlobs[1] {
+			t.Errorf("expected distinct randomized blob paths, both were %q", qrStore.writtenBlobs[0])
+		}
+		for _, blob := range qrStore.writtenBlobs {
+			if !strings.HasPrefix(blob, "qrcodes/u1/c1-") || !strings.HasSuffix(blob, ".png") {
+				t.Errorf("unexpected blob path format: %q", blob)
+			}
+			if blob == "qrcodes/u1/c1.png" {
+				t.Errorf("blob path must not be predictable: %q", blob)
+			}
+		}
+		if qrStore.lastOpts == nil {
+			t.Fatalf("expected SignedURLOptions to be captured")
+		}
+		if qrStore.lastOpts.Scheme != gcs.SigningSchemeV4 {
+			t.Errorf("expected SigningSchemeV4, got %v", qrStore.lastOpts.Scheme)
+		}
+		if qrStore.lastOpts.Method != http.MethodGet {
+			t.Errorf("expected GET method, got %q", qrStore.lastOpts.Method)
+		}
+		wantExpiry := fixedNow.Add(time.Duration(config.QRCodeSignedURLTTLSeconds) * time.Second)
+		if !qrStore.lastOpts.Expires.Equal(wantExpiry) {
+			t.Errorf("expected Expires=%v, got %v", wantExpiry, qrStore.lastOpts.Expires)
+		}
+	})
+
+	t.Run("returns empty string on signing error without falling back to public URL", func(t *testing.T) {
+		qrStore := &fakeQRObjectStore{
+			signErr: errors.New("iam.serviceAccounts.signBlob permission denied"),
+		}
+		repo := NewStoreRepository(nil, nil, nil, "test-bucket")
+		repo.qrStore = qrStore
+
+		if got := repo.UploadQRCodeToStorage(ctx, []byte("png"), "u1", "c1"); got != "" {
+			t.Errorf("expected empty string when signing fails, got %q", got)
+		}
+	})
+
+	t.Run("returns empty string on write error", func(t *testing.T) {
+		qrStore := &fakeQRObjectStore{
+			writeErr: errors.New("storage write failed"),
+		}
+		repo := NewStoreRepository(nil, nil, nil, "test-bucket")
+		repo.qrStore = qrStore
+
+		if got := repo.UploadQRCodeToStorage(ctx, []byte("png"), "u1", "c1"); got != "" {
+			t.Errorf("expected empty string when write fails, got %q", got)
+		}
+		if qrStore.lastOpts != nil {
+			t.Errorf("expected SignedURL not to be called after write error")
+		}
+	})
 }

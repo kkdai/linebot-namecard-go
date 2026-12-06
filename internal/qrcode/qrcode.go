@@ -8,15 +8,27 @@ import (
 	goqrcode "github.com/skip2/go-qrcode"
 )
 
+// escapeVCardValue escapes special vCard 3.0 characters (backslash, newlines, semicolon, comma)
+// to prevent field corruption or property injection.
+func escapeVCardValue(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, "\r\n", `\n`)
+	s = strings.ReplaceAll(s, "\r", `\n`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
+	s = strings.ReplaceAll(s, ";", `\;`)
+	s = strings.ReplaceAll(s, ",", `\,`)
+	return s
+}
+
 // GenerateVCardString generates a vCard 3.0 formatted string from namecard fields.
 func GenerateVCardString(namecardData map[string]string) string {
-	name := namecardData["name"]
-	title := namecardData["title"]
-	company := namecardData["company"]
+	name := escapeVCardValue(namecardData["name"])
+	title := escapeVCardValue(namecardData["title"])
+	company := escapeVCardValue(namecardData["company"])
 	phone := namecardData["phone"]
-	email := namecardData["email"]
-	address := namecardData["address"]
-	memo := namecardData["memo"]
+	email := escapeVCardValue(namecardData["email"])
+	address := escapeVCardValue(namecardData["address"])
+	memo := escapeVCardValue(namecardData["memo"])
 
 	vcardLines := []string{
 		"BEGIN:VCARD",
@@ -36,7 +48,7 @@ func GenerateVCardString(namecardData map[string]string) string {
 	if phone != "" {
 		cleanPhone := strings.ReplaceAll(phone, "-", "")
 		cleanPhone = strings.ReplaceAll(cleanPhone, " ", "")
-		vcardLines = append(vcardLines, fmt.Sprintf("TEL;TYPE=WORK,VOICE:%s", cleanPhone))
+		vcardLines = append(vcardLines, fmt.Sprintf("TEL;TYPE=WORK,VOICE:%s", escapeVCardValue(cleanPhone)))
 	}
 
 	if email != "" {
@@ -48,10 +60,7 @@ func GenerateVCardString(namecardData map[string]string) string {
 	}
 
 	if memo != "" {
-		escapedMemo := strings.ReplaceAll(memo, "\n", `\n`)
-		escapedMemo = strings.ReplaceAll(escapedMemo, ",", `\,`)
-		escapedMemo = strings.ReplaceAll(escapedMemo, ";", `\;`)
-		vcardLines = append(vcardLines, fmt.Sprintf("NOTE:%s", escapedMemo))
+		vcardLines = append(vcardLines, fmt.Sprintf("NOTE:%s", memo))
 	}
 
 	vcardLines = append(vcardLines, "END:VCARD")

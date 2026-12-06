@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -30,7 +31,7 @@ type CardRepository interface {
 	UpdateNamecardMemo(ctx context.Context, cardID, userID, memo string) bool
 	UpdateNamecardField(ctx context.Context, userID, cardID, field, value string) bool
 	CheckIfCardExists(ctx context.Context, card models.Namecard, userID string) string
-	RemoveRedundantData(ctx context.Context, userID string)
+	RemoveRedundantData(ctx context.Context, userID string) (deleted int, failed int)
 	GetNamecardStatistics(ctx context.Context, userID string) models.Statistics
 	UploadQRCodeToStorage(ctx context.Context, pngBytes []byte, userID, cardID string) string
 }
@@ -58,8 +59,32 @@ type StoreRepository struct {
 	primary       CardStore
 	legacy        LegacyCardReader
 	storageBucket *gcs.BucketHandle
+	qrStore       qrObjectStore
 	bucketName    string
 	UploadQRFunc  func(ctx context.Context, pngBytes []byte, userID, cardID string) string
+}
+
+type qrObjectStore interface {
+	WritePNG(ctx context.Context, blobName string, pngBytes []byte) error
+	SignedURL(blobName string, opts *gcs.SignedURLOptions) (string, error)
+}
+
+type gcsQRObjectStore struct {
+	bucket *gcs.BucketHandle
+}
+
+func (g *gcsQRObjectStore) WritePNG(ctx context.Context, blobName string, pngBytes []byte) error {
+	w := g.bucket.Object(blobName).NewWriter(ctx)
+	w.ContentType = "image/png"
+	if _, err := w.Write(pngBytes); err != nil {
+		_ = w.Close()
+		return err
+	}
+	return w.Close()
+}
+
+func (g *gcsQRObjectStore) SignedURL(blobName string, opts *gcs.SignedURLOptions) (string, error) {
+	return g.bucket.SignedURL(blobName, opts)
 }
 
 // NewStoreRepository creates a StoreRepository. If cloud clients are nil, it operates in shared-memory mode.
@@ -435,17 +460,14 @@ func (r *StoreRepository) CheckIfCardExists(ctx context.Context, card models.Nam
 	return ""
 }
 
-func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string) {
-	all := r.GetAllCards(ctx, userID)
+func findRedundantCardIDs(all map[string]models.Namecard) []string {
 	if len(all) <= 1 {
-		r.invalidateCache(userID)
-		return
+		return nil
 	}
 
 	cids := sortedCardIDs(all)
 	kept := make([]models.Namecard, 0, len(cids))
-	deletedAny := false
-	deleteFailed := false
+	var redundant []string
 
 	for _, cid := range cids {
 		card := all[cid]
@@ -457,28 +479,49 @@ func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string
 			}
 		}
 		if isDup {
-			// Delete duplicate from Firestore only (never delete from legacy RTDB)
-			if r.primary != nil {
-				if err := r.primary.DeleteCard(ctx, userID, cid); err != nil {
-					log.Printf("storage.RemoveRedundantData: Firestore delete failed (userID=%s cardID=%s): %v", userID, cid, err)
-					deleteFailed = true
-					continue
-				}
-			}
-			r.mu.Lock()
-			if r.memCards[userID] != nil {
-				delete(r.memCards[userID], cid)
-			}
-			r.mu.Unlock()
-			deletedAny = true
+			redundant = append(redundant, cid)
 		} else {
 			kept = append(kept, card)
 		}
 	}
+	return redundant
+}
 
-	if !deleteFailed || deletedAny {
+// CountRedundantCards returns the number of duplicate cards that RemoveRedundantData would remove.
+func CountRedundantCards(all map[string]models.Namecard) int {
+	return len(findRedundantCardIDs(all))
+}
+
+func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string) (deleted int, failed int) {
+	all := r.GetAllCards(ctx, userID)
+	if len(all) <= 1 {
+		r.invalidateCache(userID)
+		return 0, 0
+	}
+
+	redundant := findRedundantCardIDs(all)
+
+	for _, cid := range redundant {
+		// Delete duplicate from Firestore only (never delete from legacy RTDB)
+		if r.primary != nil {
+			if err := r.primary.DeleteCard(ctx, userID, cid); err != nil {
+				log.Printf("storage.RemoveRedundantData: Firestore delete failed (userID=%s cardID=%s): %v", userID, cid, err)
+				failed++
+				continue
+			}
+		}
+		r.mu.Lock()
+		if r.memCards[userID] != nil {
+			delete(r.memCards[userID], cid)
+		}
+		r.mu.Unlock()
+		deleted++
+	}
+
+	if failed == 0 || deleted > 0 {
 		r.invalidateCache(userID)
 	}
+	return deleted, failed
 }
 
 func sortedCardIDs(cards map[string]models.Namecard) []string {
@@ -560,28 +603,32 @@ func (r *StoreRepository) UploadQRCodeToStorage(ctx context.Context, pngBytes []
 	if r.UploadQRFunc != nil {
 		return r.UploadQRFunc(ctx, pngBytes, userID, cardID)
 	}
-	if r.storageBucket == nil {
+	store := r.qrStore
+	if store == nil && r.storageBucket != nil {
+		store = &gcsQRObjectStore{bucket: r.storageBucket}
+	}
+	if store == nil {
 		return ""
 	}
 
-	blobName := fmt.Sprintf("qrcodes/%s/%s.png", userID, cardID)
-	obj := r.storageBucket.Object(blobName)
-	w := obj.NewWriter(ctx)
-	w.ContentType = "image/png"
-	if _, err := w.Write(pngBytes); err != nil {
+	blobName := fmt.Sprintf("qrcodes/%s/%s-%s.png", userID, cardID, uuid.NewString())
+	if err := store.WritePNG(ctx, blobName, pngBytes); err != nil {
 		log.Printf("storage.UploadQRCodeToStorage: write failed (userID=%s cardID=%s): %v", userID, cardID, err)
-		_ = w.Close()
-		return ""
-	}
-	if err := w.Close(); err != nil {
-		log.Printf("storage.UploadQRCodeToStorage: close failed (userID=%s cardID=%s): %v", userID, cardID, err)
 		return ""
 	}
 
-	// Make publicly readable (matching blob.make_public() in Python)
-	if err := obj.ACL().Set(ctx, gcs.AllUsers, gcs.RoleReader); err != nil {
-		log.Printf("storage.UploadQRCodeToStorage: ACL set failed (userID=%s cardID=%s): %v", userID, cardID, err)
+	now := time.Now()
+	if r.nowFunc != nil {
+		now = r.nowFunc()
 	}
-
-	return fmt.Sprintf("https://storage.googleapis.com/%s/%s", r.bucketName, blobName)
+	signedURL, err := store.SignedURL(blobName, &gcs.SignedURLOptions{
+		Scheme:  gcs.SigningSchemeV4,
+		Method:  http.MethodGet,
+		Expires: now.Add(time.Duration(config.QRCodeSignedURLTTLSeconds) * time.Second),
+	})
+	if err != nil {
+		log.Printf("storage.UploadQRCodeToStorage: V4 SignedURL failed (ensure service account has iam.serviceAccounts.signBlob) (userID=%s cardID=%s): %v", userID, cardID, err)
+		return ""
+	}
+	return signedURL
 }

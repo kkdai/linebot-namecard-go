@@ -405,6 +405,48 @@ func (h *BotHandler) HandlePostbackEvent(ctx context.Context, replyToken, userID
 			},
 		})
 
+	case "confirm_remove":
+		st, ok := h.StateStore.Get(ctx, userID)
+		if !ok || st.Action != models.ActionPendingRemove {
+			return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
+				{
+					Type:       "text",
+					Text:       "操作已過期，請重新操作",
+					QuickReply: flex.GetQuickReplyItems(),
+				},
+			})
+		}
+		h.StateStore.Delete(ctx, userID)
+		deleted, failed := h.Repo.RemoveRedundantData(ctx, userID)
+		var replyText string
+		switch {
+		case failed == 0:
+			replyText = fmt.Sprintf("已清除 %d 筆重複名片資料。", deleted)
+		case deleted > 0:
+			replyText = fmt.Sprintf("已清除 %d 筆，另有 %d 筆刪除失敗，請稍後再試。", deleted, failed)
+		default:
+			replyText = "儲存失敗，請稍後再試。"
+		}
+		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
+			{
+				Type:       "text",
+				Text:       replyText,
+				QuickReply: flex.GetQuickReplyItems(),
+			},
+		})
+
+	case "cancel_remove":
+		if st, ok := h.StateStore.Get(ctx, userID); ok && st.Action == models.ActionPendingRemove {
+			h.StateStore.Delete(ctx, userID)
+		}
+		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
+			{
+				Type:       "text",
+				Text:       "已取消刪除重複名片。",
+				QuickReply: flex.GetQuickReplyItems(),
+			},
+		})
+
 	case "cancel_backside":
 		if st, ok := h.StateStore.Get(ctx, userID); ok && st.Action == models.ActionAwaitingBacksideImage {
 			h.StateStore.Delete(ctx, userID)
@@ -482,7 +524,13 @@ func (h *BotHandler) HandlePostbackEvent(ctx context.Context, replyToken, userID
 		fieldToEdit := values.Get("field")
 		fieldLabel, ok := config.FieldLabels[fieldToEdit]
 		if !ok {
-			fieldLabel = "資料"
+			return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
+				{
+					Type:       "text",
+					Text:       "不支援編輯此欄位。",
+					QuickReply: flex.GetQuickReplyItems(),
+				},
+			})
 		}
 		h.StateStore.Set(ctx, userID, models.UserState{
 			Action:    models.ActionEditingField,
@@ -579,12 +627,25 @@ func (h *BotHandler) HandleTextEvent(ctx context.Context, replyToken, userID, ms
 	case userAction == models.ActionEditingField:
 		return h.handleEditFieldState(ctx, replyToken, userID, st, msg)
 	case msg == "remove":
-		h.Repo.RemoveRedundantData(ctx, userID)
+		dupCount := storage.CountRedundantCards(h.Repo.GetAllCards(ctx, userID))
+		if dupCount == 0 {
+			return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
+				{
+					Type:       "text",
+					Text:       "目前沒有重複的名片資料。",
+					QuickReply: flex.GetQuickReplyItems(),
+				},
+			})
+		}
+		h.StateStore.Set(ctx, userID, models.UserState{
+			Action:    models.ActionPendingRemove,
+			ExpiresAt: h.now() + config.InteractiveStateTimeoutSeconds,
+		})
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 			{
 				Type:       "text",
-				Text:       "Redundant data removal complete.",
-				QuickReply: flex.GetQuickReplyItems(),
+				Text:       fmt.Sprintf("偵測到 %d 筆重複名片，是否確定要刪除？", dupCount),
+				QuickReply: flex.GetConfirmRemoveQuickReply(),
 			},
 		})
 	default:
@@ -865,12 +926,13 @@ func (h *BotHandler) FinalizeAndSaveCards(ctx context.Context, cards []models.Na
 }
 
 func (h *BotHandler) replyParseError(ctx context.Context, replyToken, rawResult string, parseErr error) error {
-	errMsg := fmt.Sprintf("無法解析這張名片，請再試一次。 錯誤資訊: %s", rawResult)
-	if parseErr == models.ErrEmptyListResponse {
-		errMsg = fmt.Sprintf("無法解析這張名片，Gemini 回傳了空的資料。 資訊: %s", rawResult)
-	}
+	log.Printf("bot.replyParseError: failed to parse Gemini result (err=%v rawLen=%d)", parseErr, len(rawResult))
 	return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
-		{Type: "text", Text: errMsg},
+		{
+			Type:       "text",
+			Text:       "無法解析這張名片，請確認照片清晰後再試一次。",
+			QuickReply: flex.GetQuickReplyItems(),
+		},
 	})
 }
 
@@ -898,8 +960,13 @@ func (h *BotHandler) enrichExistingCardWithBackside(ctx context.Context, replyTo
 
 	rawResult, err := h.Vision.EnrichJSONWithBackside(ctx, string(existingJSON), backBytes, config.EnrichBacksidePrompt)
 	if err != nil {
+		log.Printf("bot.enrichExistingCardWithBackside: Vision failed (userID=%s cardID=%s): %v", userID, cardID, err)
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
-			{Type: "text", Text: fmt.Sprintf("無法解析這張名片，請再試一次。 錯誤資訊: %v", err)},
+			{
+				Type:       "text",
+				Text:       "無法辨識這張名片，請稍後再試。",
+				QuickReply: flex.GetQuickReplyItems(),
+			},
 		})
 	}
 
@@ -975,8 +1042,13 @@ func (h *BotHandler) HandleImageEventWithSet(ctx context.Context, replyToken, us
 		case imageSetPairedHere:
 			rawResult, err := h.Vision.GenerateJSONFromTwoImages(ctx, frontBytes, backBytes, config.DoubleSidedImagePrompt)
 			if err != nil {
+				log.Printf("bot.HandleImageEventWithSet: two-image Vision failed (userID=%s): %v", userID, err)
 				return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
-					{Type: "text", Text: fmt.Sprintf("無法解析這張名片，請再試一次。 錯誤資訊: %v", err)},
+					{
+						Type:       "text",
+						Text:       "無法辨識這張名片，請稍後再試。",
+						QuickReply: flex.GetQuickReplyItems(),
+					},
 				})
 			}
 			cards, parseErr := models.ParseGeminiResultToNamecards(rawResult)
@@ -1006,8 +1078,13 @@ func (h *BotHandler) HandleImageEventWithSet(ctx context.Context, replyToken, us
 
 	rawResult, err := h.Vision.GenerateJSONFromImage(ctx, imageContent, config.ImagePrompt)
 	if err != nil {
+		log.Printf("bot.HandleImageEventWithSet: single-image Vision failed (userID=%s): %v", userID, err)
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
-			{Type: "text", Text: fmt.Sprintf("無法解析這張名片，請再試一次。 錯誤資訊: %v", err)},
+			{
+				Type:       "text",
+				Text:       "無法辨識這張名片，請稍後再試。",
+				QuickReply: flex.GetQuickReplyItems(),
+			},
 		})
 	}
 

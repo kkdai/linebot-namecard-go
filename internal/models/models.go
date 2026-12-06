@@ -171,6 +171,7 @@ const (
 	ActionAddingMemo            UserActionType = "adding_memo"
 	ActionEditingField          UserActionType = "editing_field"
 	ActionPendingUpdate         UserActionType = "pending_update"
+	ActionPendingRemove         UserActionType = "pending_remove"
 )
 
 // UserState represents a user's multi-step interactive state stored in shared memory and Firestore.
