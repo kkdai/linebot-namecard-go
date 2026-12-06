@@ -87,9 +87,10 @@ func (f *FirestoreDocStore) ListDocs(ctx context.Context, collection string) (ma
 // awaiting backside image, adding memo, editing field, pending update confirmation)
 // in shared memory and persists them to Firestore.
 type UserStateStore struct {
-	mu    sync.RWMutex
-	cache map[string]models.UserState
-	store DocumentStore
+	mu      sync.RWMutex
+	cache   map[string]models.UserState
+	store   DocumentStore
+	NowFunc func() float64
 }
 
 // NewUserStateStore creates a shared UserStateStore backed by memory and optional Firestore DocumentStore.
@@ -100,12 +101,47 @@ func NewUserStateStore(store DocumentStore) *UserStateStore {
 	}
 }
 
+// Now returns the current Unix timestamp in seconds using NowFunc if set, or time.Now otherwise.
+func (s *UserStateStore) Now() float64 {
+	if s != nil && s.NowFunc != nil {
+		return s.NowFunc()
+	}
+	return float64(time.Now().UnixNano()) / 1e9
+}
+
+func isStateExpired(st models.UserState, now float64) bool {
+	return st.ExpiresAt <= 0 || st.ExpiresAt <= now
+}
+
+func (s *UserStateStore) deleteIfExpired(ctx context.Context, userID string, now float64) {
+	deleted := false
+	s.mu.Lock()
+	if cur, exists := s.cache[userID]; exists && isStateExpired(cur, now) {
+		delete(s.cache, userID)
+		deleted = true
+	}
+	s.mu.Unlock()
+
+	if deleted && s.store != nil {
+		if err := s.store.DeleteDoc(ctx, config.FirestoreUserStateCollection, userID); err != nil {
+			log.Printf("memory.UserStateStore.Get: DeleteDoc expired state failed (userID=%s): %v", userID, err)
+		}
+	}
+}
+
 // Get retrieves the current state for userID from shared memory, falling back to Firestore if not cached.
+// Expired states (including legacy states with ExpiresAt == 0) are deleted and treated as non-existent.
 func (s *UserStateStore) Get(ctx context.Context, userID string) (models.UserState, bool) {
+	now := s.Now()
+
 	s.mu.RLock()
 	st, ok := s.cache[userID]
 	s.mu.RUnlock()
 	if ok {
+		if isStateExpired(st, now) {
+			s.deleteIfExpired(ctx, userID, now)
+			return models.UserState{}, false
+		}
 		return st, true
 	}
 
@@ -119,6 +155,10 @@ func (s *UserStateStore) Get(ctx context.Context, userID string) (models.UserSta
 				if err := json.Unmarshal([]byte(rawJSON), &loaded); err != nil {
 					log.Printf("memory.UserStateStore.Get: unmarshal failed (userID=%s): %v", userID, err)
 				} else if loaded.Action != "" {
+					if isStateExpired(loaded, now) {
+						s.Delete(ctx, userID)
+						return models.UserState{}, false
+					}
 					s.mu.Lock()
 					s.cache[userID] = loaded
 					s.mu.Unlock()
@@ -174,13 +214,13 @@ func (s *UserStateStore) ClearAll() {
 	s.cache = make(map[string]models.UserState)
 }
 
-// SweepExpiredStates removes all expired states (ExpiresAt > 0 && ExpiresAt <= now) from shared memory and Firestore.
+// SweepExpiredStates removes all expired states (including legacy states with ExpiresAt <= 0) from shared memory and Firestore.
 func (s *UserStateStore) SweepExpiredStates(ctx context.Context, now float64) {
 	var expiredUsers []string
 
 	s.mu.Lock()
 	for uid, st := range s.cache {
-		if st.ExpiresAt > 0 && st.ExpiresAt <= now {
+		if isStateExpired(st, now) {
 			delete(s.cache, uid)
 			expiredUsers = append(expiredUsers, uid)
 		}

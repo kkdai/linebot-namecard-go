@@ -304,6 +304,7 @@ func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
 				UpdateType: "memo",
 				CardID:     args.CardID,
 				Memo:       args.Memo,
+				ExpiresAt:  s.stateStore.Now() + config.InteractiveStateTimeoutSeconds,
 			})
 			return UpdateResult{Success: true}, nil
 		},
@@ -324,6 +325,7 @@ func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
 				CardID:     args.CardID,
 				Field:      args.Field,
 				Value:      args.Value,
+				ExpiresAt:  s.stateStore.Now() + config.InteractiveStateTimeoutSeconds,
 			})
 			return UpdateResult{Success: true}, nil
 		},

@@ -9,6 +9,7 @@ import (
 	"google.golang.org/adk/model"
 	"google.golang.org/genai"
 
+	"github.com/kkdai/linebot-namecard-go/internal/config"
 	internalmem "github.com/kkdai/linebot-namecard-go/internal/memory"
 	"github.com/kkdai/linebot-namecard-go/internal/models"
 	"github.com/kkdai/linebot-namecard-go/internal/storage"
@@ -324,5 +325,79 @@ func TestADKService_SearchNamecardsAndGetAllCap(t *testing.T) {
 	}
 	if truncated, ok := getAllModel.toolResponse["truncated"].(bool); !ok || !truncated {
 		t.Errorf("expected truncated=true, got %#v", getAllModel.toolResponse["truncated"])
+	}
+}
+
+func TestADKService_UpdateToolsSetExpiresAt(t *testing.T) {
+	ctx := context.Background()
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	const userID = "user-update-ttl"
+	repo.AddNamecard(ctx, models.Namecard{
+		CardID: "c-1",
+		Name:   "王大明",
+		Phone:  "0912-345-678",
+	}, userID)
+
+	tests := []struct {
+		name           string
+		toolName       string
+		toolArgs       map[string]any
+		wantUpdateType string
+	}{
+		{
+			name:           "update_namecard_memo sets ExpiresAt",
+			toolName:       "update_namecard_memo",
+			toolArgs:       map[string]any{"card_id": "c-1", "memo": "重要客戶"},
+			wantUpdateType: "memo",
+		},
+		{
+			name:           "update_namecard_field sets ExpiresAt",
+			toolName:       "update_namecard_field",
+			toolArgs:       map[string]any{"card_id": "c-1", "field": "phone", "value": "0988-000-111"},
+			wantUpdateType: "field",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := 5000.0
+			stateStore := internalmem.NewUserStateStore(nil)
+			stateStore.NowFunc = func() float64 { return now }
+
+			m := &inspectToolResponseModel{
+				toolName: tt.toolName,
+				toolArgs: tt.toolArgs,
+			}
+			svc, err := NewADKService(ctx, "test-project", "global", repo,
+				stateStore,
+				internalmem.NewFirestoreSessionService(nil),
+				internalmem.NewFirestoreMemoryService(nil),
+				m,
+			)
+			if err != nil {
+				t.Fatalf("NewADKService failed: %v", err)
+			}
+			if _, err := svc.RunQuery(ctx, userID, "更新名片"); err != nil {
+				t.Fatalf("RunQuery failed: %v", err)
+			}
+
+			st, ok := stateStore.Get(ctx, userID)
+			if !ok {
+				t.Fatalf("expected pending_update state to be stored")
+			}
+			if st.Action != models.ActionPendingUpdate || st.UpdateType != tt.wantUpdateType {
+				t.Errorf("unexpected state: %+v", st)
+			}
+			wantExpiry := now + config.InteractiveStateTimeoutSeconds
+			if st.ExpiresAt != wantExpiry {
+				t.Errorf("expected ExpiresAt=%v, got %v", wantExpiry, st.ExpiresAt)
+			}
+
+			// Verify state expires once clock reaches ExpiresAt
+			now = wantExpiry
+			if _, ok := stateStore.Get(ctx, userID); ok {
+				t.Errorf("expected pending_update state to be expired at %v", now)
+			}
+		})
 	}
 }

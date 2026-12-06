@@ -12,8 +12,9 @@ const (
 	FirestoreUserStateCollection  = "user_states"
 	FirestoreADKSessionCollection = "adk_sessions"
 	FirestoreADKMemoryCollection  = "adk_memories"
-	PendingBacksideTimeoutSeconds = 300
-	ImageSetPairTimeoutSeconds    = 5
+	PendingBacksideTimeoutSeconds  = 300
+	InteractiveStateTimeoutSeconds = 600
+	ImageSetPairTimeoutSeconds     = 5
 	StateSweepIntervalSeconds     = 300
 	WebhookAsyncTimeoutSeconds    = 60
 	LoadingAnimationSeconds       = 20

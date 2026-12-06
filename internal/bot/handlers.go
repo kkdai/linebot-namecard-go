@@ -163,14 +163,11 @@ func NewBotHandler(
 	queryAgent agent.SmartQueryEngine,
 ) *BotHandler {
 	return &BotHandler{
-		Line:       line,
-		Repo:       repo,
-		StateStore: stateStore,
-		Vision:     vision,
-		QueryAgent: queryAgent,
-		NowFunc: func() float64 {
-			return float64(time.Now().UnixNano()) / 1e9
-		},
+		Line:                line,
+		Repo:                repo,
+		StateStore:          stateStore,
+		Vision:              vision,
+		QueryAgent:          queryAgent,
 		ImageSetPairTimeout: time.Duration(config.ImageSetPairTimeoutSeconds) * time.Second,
 		pendingImageSet:     make(map[string]*pendingImageSetEntry),
 	}
@@ -179,6 +176,9 @@ func NewBotHandler(
 func (h *BotHandler) now() float64 {
 	if h.NowFunc != nil {
 		return h.NowFunc()
+	}
+	if h.StateStore != nil {
+		return h.StateStore.Now()
 	}
 	return float64(time.Now().UnixNano()) / 1e9
 }
@@ -339,7 +339,7 @@ func (h *BotHandler) HandlePostbackEvent(ctx context.Context, replyToken, userID
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 			{
 				Type:       "text",
-				Text:       "沒有待確認的更新操作，或操作已過期。",
+				Text:       "操作已過期，請重新操作",
 				QuickReply: flex.GetQuickReplyItems(),
 			},
 		})
@@ -413,8 +413,9 @@ func (h *BotHandler) HandlePostbackEvent(ctx context.Context, replyToken, userID
 
 	case "add_memo":
 		h.StateStore.Set(ctx, userID, models.UserState{
-			Action: models.ActionAddingMemo,
-			CardID: cardID,
+			Action:    models.ActionAddingMemo,
+			CardID:    cardID,
+			ExpiresAt: h.now() + config.InteractiveStateTimeoutSeconds,
 		})
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 			{Type: "text", Text: fmt.Sprintf("請輸入關於「%s」的備忘錄：", cardName)},
@@ -433,9 +434,10 @@ func (h *BotHandler) HandlePostbackEvent(ctx context.Context, replyToken, userID
 			fieldLabel = "資料"
 		}
 		h.StateStore.Set(ctx, userID, models.UserState{
-			Action: models.ActionEditingField,
-			CardID: cardID,
-			Field:  fieldToEdit,
+			Action:    models.ActionEditingField,
+			CardID:    cardID,
+			Field:     fieldToEdit,
+			ExpiresAt: h.now() + config.InteractiveStateTimeoutSeconds,
 		})
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 			{Type: "text", Text: fmt.Sprintf("請輸入「%s」的新「%s」：", cardName, fieldLabel)},
