@@ -331,6 +331,7 @@ func (r *StoreRepository) AddNamecard(ctx context.Context, card models.Namecard,
 	if r.primary != nil {
 		if err := r.primary.SetCard(ctx, userID, cardID, card); err != nil {
 			log.Printf("storage.AddNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
+			return ""
 		}
 	}
 
@@ -361,6 +362,7 @@ func (r *StoreRepository) UpdateNamecard(ctx context.Context, userID, cardID str
 	if r.primary != nil {
 		if err := r.primary.SetCard(ctx, userID, cardID, *existing); err != nil {
 			log.Printf("storage.UpdateNamecard: Firestore set failed (userID=%s cardID=%s): %v", userID, cardID, err)
+			return false
 		}
 	}
 
@@ -405,6 +407,7 @@ func (r *StoreRepository) UpdateNamecardField(ctx context.Context, userID, cardI
 	if r.primary != nil {
 		if err := r.primary.SetCard(ctx, userID, cardID, *card); err != nil {
 			log.Printf("storage.UpdateNamecardField: Firestore set failed (userID=%s cardID=%s field=%s): %v", userID, cardID, field, err)
+			return false
 		}
 	}
 
@@ -433,15 +436,16 @@ func (r *StoreRepository) CheckIfCardExists(ctx context.Context, card models.Nam
 }
 
 func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string) {
-	defer r.invalidateCache(userID)
-
 	all := r.GetAllCards(ctx, userID)
 	if len(all) <= 1 {
+		r.invalidateCache(userID)
 		return
 	}
 
 	cids := sortedCardIDs(all)
 	kept := make([]models.Namecard, 0, len(cids))
+	deletedAny := false
+	deleteFailed := false
 
 	for _, cid := range cids {
 		card := all[cid]
@@ -457,6 +461,8 @@ func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string
 			if r.primary != nil {
 				if err := r.primary.DeleteCard(ctx, userID, cid); err != nil {
 					log.Printf("storage.RemoveRedundantData: Firestore delete failed (userID=%s cardID=%s): %v", userID, cid, err)
+					deleteFailed = true
+					continue
 				}
 			}
 			r.mu.Lock()
@@ -464,9 +470,14 @@ func (r *StoreRepository) RemoveRedundantData(ctx context.Context, userID string
 				delete(r.memCards[userID], cid)
 			}
 			r.mu.Unlock()
+			deletedAny = true
 		} else {
 			kept = append(kept, card)
 		}
+	}
+
+	if !deleteFailed || deletedAny {
+		r.invalidateCache(userID)
 	}
 }
 

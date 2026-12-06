@@ -331,7 +331,7 @@ func (h *BotHandler) HandlePostbackEvent(ctx context.Context, replyToken, userID
 			return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 				{
 					Type:       "text",
-					Text:       "更新資料時發生錯誤，請稍後再試。",
+					Text:       "儲存失敗，請稍後再試。",
 					QuickReply: flex.GetQuickReplyItems(),
 				},
 			})
@@ -555,7 +555,7 @@ func (h *BotHandler) handleAddMemoState(ctx context.Context, replyToken, userID 
 	return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 		{
 			Type:       "text",
-			Text:       "新增備忘錄時發生錯誤，請稍後再試。",
+			Text:       "儲存失敗，請稍後再試。",
 			QuickReply: flex.GetQuickReplyItems(),
 		},
 	})
@@ -586,7 +586,7 @@ func (h *BotHandler) handleEditFieldState(ctx context.Context, replyToken, userI
 	return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 		{
 			Type:       "text",
-			Text:       "更新資料時發生錯誤，請稍後再試。",
+			Text:       "儲存失敗，請稍後再試。",
 			QuickReply: flex.GetQuickReplyItems(),
 		},
 	})
@@ -741,7 +741,7 @@ func (h *BotHandler) FinalizeAndSaveCard(ctx context.Context, cardObj models.Nam
 	return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 		{
 			Type:       "text",
-			Text:       "儲存名片時發生錯誤。",
+			Text:       "儲存失敗，請稍後再試。",
 			QuickReply: flex.GetQuickReplyItems(),
 		},
 	})
@@ -760,6 +760,7 @@ func (h *BotHandler) FinalizeAndSaveCards(ctx context.Context, cards []models.Na
 	var replyMsgs []ReplyMessage
 	savedCount := 0
 	existingCount := 0
+	failedCount := 0
 
 	for _, cardObj := range cards {
 		if existingID := h.Repo.CheckIfCardExists(ctx, cardObj, userID); existingID != "" {
@@ -779,19 +780,29 @@ func (h *BotHandler) FinalizeAndSaveCards(ctx context.Context, cards []models.Na
 				fm := flex.GetNamecardFlexMsg(cardObj.ToMap(), cardID)
 				replyMsgs = append(replyMsgs, ReplyMessage{Type: "flex", Flex: &fm})
 			}
+		} else {
+			failedCount++
 		}
 	}
 
 	var summary string
 	switch {
-	case savedCount > 0 && existingCount == 0:
+	case savedCount > 0 && existingCount == 0 && failedCount == 0:
 		summary = fmt.Sprintf("已辨識並儲存 %d 張名片資料。", savedCount)
-	case savedCount > 0 && existingCount > 0:
+	case savedCount > 0 && existingCount > 0 && failedCount == 0:
 		summary = fmt.Sprintf("已新增 %d 張名片，另有 %d 張已存在資料庫中。", savedCount, existingCount)
+	case savedCount > 0 && failedCount > 0:
+		if existingCount > 0 {
+			summary = fmt.Sprintf("已新增 %d 張名片、%d 張已存在資料庫中，另有 %d 張儲存失敗，請稍後再試。", savedCount, existingCount, failedCount)
+		} else {
+			summary = fmt.Sprintf("已新增 %d 張名片，另有 %d 張儲存失敗，請稍後再試。", savedCount, failedCount)
+		}
+	case existingCount > 0 && failedCount > 0:
+		summary = fmt.Sprintf("有 %d 張名片已存在資料庫中，另有 %d 張儲存失敗，請稍後再試。", existingCount, failedCount)
 	case existingCount > 0:
 		summary = "這些名片已經存在資料庫中。"
 	default:
-		summary = "儲存名片時發生錯誤。"
+		summary = "儲存失敗，請稍後再試。"
 	}
 
 	replyMsgs = append(replyMsgs, ReplyMessage{
@@ -850,7 +861,7 @@ func (h *BotHandler) enrichExistingCardWithBackside(ctx context.Context, replyTo
 		return h.Line.ReplyMessages(ctx, replyToken, []ReplyMessage{
 			{
 				Type:       "text",
-				Text:       "更新名片背面資料時發生錯誤，請稍後再試。",
+				Text:       "儲存失敗，請稍後再試。",
 				QuickReply: flex.GetQuickReplyItems(),
 			},
 		})

@@ -299,6 +299,9 @@ func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
 			Description: "更新特定名片的備忘錄／記事資訊。",
 		},
 		func(tctx adkagent.ToolContext, args UpdateMemoArgs) (UpdateResult, error) {
+			if s.repo.GetCardByID(tctx, tctx.UserID(), args.CardID) == nil {
+				return UpdateResult{Success: false}, nil
+			}
 			s.stateStore.Set(tctx, tctx.UserID(), models.UserState{
 				Action:     models.ActionPendingUpdate,
 				UpdateType: "memo",
@@ -319,6 +322,14 @@ func (s *ADKService) buildSharedTools() ([]tool.Tool, error) {
 			Description: "更新特定名片的指定欄位（可選欄位有：name、title、company、address、phone、email）。",
 		},
 		func(tctx adkagent.ToolContext, args UpdateFieldArgs) (UpdateResult, error) {
+			if s.repo.GetCardByID(tctx, tctx.UserID(), args.CardID) == nil {
+				return UpdateResult{Success: false}, nil
+			}
+			switch strings.ToLower(args.Field) {
+			case "name", "title", "company", "address", "phone", "email", "memo":
+			default:
+				return UpdateResult{Success: false}, nil
+			}
 			s.stateStore.Set(tctx, tctx.UserID(), models.UserState{
 				Action:     models.ActionPendingUpdate,
 				UpdateType: "field",

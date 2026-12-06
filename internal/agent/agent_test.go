@@ -401,3 +401,82 @@ func TestADKService_UpdateToolsSetExpiresAt(t *testing.T) {
 		})
 	}
 }
+
+func TestADKService_UpdateToolsValidationAndFailure(t *testing.T) {
+	ctx := context.Background()
+	repo := storage.NewStoreRepository(nil, nil, nil, "")
+	const userID = "user-update-tool"
+
+	repo.AddNamecard(ctx, models.Namecard{
+		CardID:  "card-1",
+		Name:    "王大明",
+		Company: "Google",
+	}, userID)
+
+	tests := []struct {
+		name           string
+		toolName       string
+		toolArgs       map[string]any
+		wantSuccess    bool
+		wantPendingSet bool
+	}{
+		{
+			name:           "update_namecard_memo fails when card does not exist",
+			toolName:       "update_namecard_memo",
+			toolArgs:       map[string]any{"card_id": "missing-card", "memo": "新備忘錄"},
+			wantSuccess:    false,
+			wantPendingSet: false,
+		},
+		{
+			name:           "update_namecard_field fails when card does not exist",
+			toolName:       "update_namecard_field",
+			toolArgs:       map[string]any{"card_id": "missing-card", "field": "title", "value": "CTO"},
+			wantSuccess:    false,
+			wantPendingSet: false,
+		},
+		{
+			name:           "update_namecard_field fails on unsupported field",
+			toolName:       "update_namecard_field",
+			toolArgs:       map[string]any{"card_id": "card-1", "field": "unknown_field", "value": "x"},
+			wantSuccess:    false,
+			wantPendingSet: false,
+		},
+		{
+			name:           "update_namecard_field succeeds for existing card and valid field",
+			toolName:       "update_namecard_field",
+			toolArgs:       map[string]any{"card_id": "card-1", "field": "title", "value": "CTO"},
+			wantSuccess:    true,
+			wantPendingSet: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stateStore := internalmem.NewUserStateStore(nil)
+			mockModel := &inspectToolResponseModel{
+				toolName: tt.toolName,
+				toolArgs: tt.toolArgs,
+			}
+			svc, err := NewADKService(ctx, "test-project", "global", repo,
+				stateStore,
+				internalmem.NewFirestoreSessionService(nil),
+				internalmem.NewFirestoreMemoryService(nil),
+				mockModel,
+			)
+			if err != nil {
+				t.Fatalf("NewADKService failed: %v", err)
+			}
+			if _, err := svc.RunQuery(ctx, userID, "更新名片"); err != nil {
+				t.Fatalf("RunQuery failed: %v", err)
+			}
+			gotSuccess, ok := mockModel.toolResponse["success"].(bool)
+			if !ok || gotSuccess != tt.wantSuccess {
+				t.Errorf("tool %s response success=%#v, want %v (full response: %#v)", tt.toolName, mockModel.toolResponse["success"], tt.wantSuccess, mockModel.toolResponse)
+			}
+			_, hasPending := stateStore.Get(ctx, userID)
+			if hasPending != tt.wantPendingSet {
+				t.Errorf("stateStore pending state = %v, want %v", hasPending, tt.wantPendingSet)
+			}
+		})
+	}
+}
