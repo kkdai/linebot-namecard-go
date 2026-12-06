@@ -13,7 +13,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	"google.golang.org/genai"
@@ -244,9 +243,7 @@ func isRetryableGeminiError(err error) bool {
 	if errors.As(err, &apiErrPtr) && apiErrPtr != nil {
 		return apiErrPtr.Code == http.StatusTooManyRequests || apiErrPtr.Code == http.StatusServiceUnavailable
 	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "429") || strings.Contains(lower, "503") ||
-		strings.Contains(lower, "resource_exhausted")
+	return false
 }
 
 func (g *GenAIClient) generate(ctx context.Context, parts []*genai.Part, schema *genai.Schema) (string, error) {
