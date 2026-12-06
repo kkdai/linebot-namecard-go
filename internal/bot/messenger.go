@@ -42,22 +42,25 @@ type SDKLineMessenger struct {
 }
 
 // NewSDKLineMessenger initializes the official LINE Messaging API and Blob API clients
-// with a bounded HTTP client timeout.
-func NewSDKLineMessenger(channelAccessToken string) (*SDKLineMessenger, error) {
+// with a bounded HTTP client timeout. Empty apiEndpoint / dataEndpoint keep the SDK defaults
+// (api.line.me / api-data.line.me); non-empty values redirect to a local fake for verification.
+func NewSDKLineMessenger(channelAccessToken, apiEndpoint, dataEndpoint string) (*SDKLineMessenger, error) {
 	httpClient := &http.Client{
 		Timeout: time.Duration(config.LineHTTPTimeoutSeconds) * time.Second,
 	}
-	msgAPI, err := messaging_api.NewMessagingApiAPI(
-		channelAccessToken,
-		messaging_api.WithHTTPClient(httpClient),
-	)
+	msgOpts := []messaging_api.MessagingApiAPIOption{messaging_api.WithHTTPClient(httpClient)}
+	if apiEndpoint != "" {
+		msgOpts = append(msgOpts, messaging_api.WithEndpoint(apiEndpoint))
+	}
+	msgAPI, err := messaging_api.NewMessagingApiAPI(channelAccessToken, msgOpts...)
 	if err != nil {
 		return nil, err
 	}
-	blobAPI, err := messaging_api.NewMessagingApiBlobAPI(
-		channelAccessToken,
-		messaging_api.WithBlobHTTPClient(httpClient),
-	)
+	blobOpts := []messaging_api.MessagingApiBlobAPIOption{messaging_api.WithBlobHTTPClient(httpClient)}
+	if dataEndpoint != "" {
+		blobOpts = append(blobOpts, messaging_api.WithBlobEndpoint(dataEndpoint))
+	}
+	blobAPI, err := messaging_api.NewMessagingApiBlobAPI(channelAccessToken, blobOpts...)
 	if err != nil {
 		return nil, err
 	}

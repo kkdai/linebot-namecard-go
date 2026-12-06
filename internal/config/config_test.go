@@ -40,3 +40,35 @@ func TestLoad_WebhookAsyncFlag(t *testing.T) {
 		}
 	})
 }
+
+func TestLoad_VerificationOverrides(t *testing.T) {
+	t.Setenv("ChannelSecret", "secret")
+	t.Setenv("ChannelAccessToken", "token")
+	t.Setenv("PROJECT_ID", "proj")
+
+	t.Run("defaults are production values", func(t *testing.T) {
+		t.Setenv("LINE_API_ENDPOINT", "")
+		t.Setenv("LINE_API_DATA_ENDPOINT", "")
+		t.Setenv("NAMECARD_MEMORY_ONLY", "")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.LineAPIEndpoint != "" || cfg.LineDataAPIEndpoint != "" || cfg.MemoryOnly {
+			t.Errorf("overrides must be off by default, got %+v", cfg)
+		}
+	})
+
+	t.Run("overrides are read", func(t *testing.T) {
+		t.Setenv("LINE_API_ENDPOINT", "http://127.0.0.1:1")
+		t.Setenv("LINE_API_DATA_ENDPOINT", "http://127.0.0.1:2")
+		t.Setenv("NAMECARD_MEMORY_ONLY", "1")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.LineAPIEndpoint != "http://127.0.0.1:1" || cfg.LineDataAPIEndpoint != "http://127.0.0.1:2" || !cfg.MemoryOnly {
+			t.Errorf("overrides not loaded: %+v", cfg)
+		}
+	})
+}

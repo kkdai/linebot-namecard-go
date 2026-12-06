@@ -12,6 +12,9 @@ import (
 	"syscall"
 	"time"
 
+	"cloud.google.com/go/firestore"
+	gcs "cloud.google.com/go/storage"
+	"firebase.google.com/go/v4/db"
 	"github.com/line/line-bot-sdk-go/v8/linebot/webhook"
 
 	"github.com/kkdai/linebot-namecard-go/internal/agent"
@@ -316,11 +319,21 @@ func main() {
 	}
 
 	// 1. Initialize Cloud Firestore, Firebase RTDB (optional), and Cloud Storage
-	fsClient, rtdbClient, bucketHandle, err := storage.InitCloudClients(ctx, cfg)
-	if err != nil {
-		log.Printf("Warning: Cloud client initialization encountered error (running with shared memory fallback): %v", err)
-	} else {
-		log.Println("Cloud Firestore & Firebase Admin SDK initialized successfully.")
+	var (
+		fsClient     *firestore.Client
+		rtdbClient   *db.Client
+		bucketHandle *gcs.BucketHandle
+	)
+	switch {
+	case cfg.MemoryOnly:
+		log.Println("NAMECARD_MEMORY_ONLY set: skipping Firestore/Firebase, using in-process memory.")
+	default:
+		fsClient, rtdbClient, bucketHandle, err = storage.InitCloudClients(ctx, cfg)
+		if err != nil {
+			log.Printf("Warning: Cloud client initialization encountered error (running with shared memory fallback): %v", err)
+		} else {
+			log.Println("Cloud Firestore & Firebase Admin SDK initialized successfully.")
+		}
 	}
 	if fsClient != nil {
 		defer func() {
@@ -361,7 +374,7 @@ func main() {
 	}
 
 	// 6. Initialize LINE Messaging API client & BotHandler
-	lineMessenger, err := bot.NewSDKLineMessenger(cfg.ChannelAccessToken)
+	lineMessenger, err := bot.NewSDKLineMessenger(cfg.ChannelAccessToken, cfg.LineAPIEndpoint, cfg.LineDataAPIEndpoint)
 	if err != nil {
 		log.Fatalf("Failed to initialize LINE Messaging API client: %v", err)
 	}

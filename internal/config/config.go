@@ -83,6 +83,11 @@ type Config struct {
 	CredentialsJSON       string
 	Port                  string
 	WebhookAsync          bool
+
+	// Verification-only overrides (see .claude/skills/verify). Empty in production.
+	LineAPIEndpoint     string // overrides https://api.line.me
+	LineDataAPIEndpoint string // overrides https://api-data.line.me
+	MemoryOnly          bool   // skip Firestore/Firebase; keep all data in process memory
 }
 
 // Load reads environment variables and validates required settings.
@@ -104,6 +109,7 @@ func Load() (*Config, error) {
 	}
 
 	webhookAsync, _ := strconv.ParseBool(os.Getenv("WEBHOOK_ASYNC"))
+	memoryOnly, _ := strconv.ParseBool(os.Getenv("NAMECARD_MEMORY_ONLY"))
 
 	cfg := &Config{
 		ChannelSecret:         os.Getenv("ChannelSecret"),
@@ -116,6 +122,9 @@ func Load() (*Config, error) {
 		CredentialsJSON:       os.Getenv("GOOGLE_APPLICATION_CREDENTIALS_JSON"),
 		Port:                  port,
 		WebhookAsync:          webhookAsync,
+		LineAPIEndpoint:       os.Getenv("LINE_API_ENDPOINT"),
+		LineDataAPIEndpoint:   os.Getenv("LINE_API_DATA_ENDPOINT"),
+		MemoryOnly:            memoryOnly,
 	}
 
 	if cfg.ChannelSecret == "" {
