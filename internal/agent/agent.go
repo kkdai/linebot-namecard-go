@@ -155,7 +155,7 @@ type ADKService struct {
 }
 
 // NewADKService initializes the shared ADK Agent and Runner backed by the shared Firestore SessionService and MemoryService.
-// If llmModel is nil, it initializes a Vertex AI Gemini model (`gemini-3.8-flash`).
+// If llmModel is nil, it initializes a Vertex AI Gemini model (`gemini-4-hydrogen`).
 func NewADKService(
 	ctx context.Context,
 	projectID, location string,

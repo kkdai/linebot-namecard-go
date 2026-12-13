@@ -30,7 +30,7 @@ const (
 	ADKSessionMaxEvents            = 40
 	ADKSessionMaxPayloadBytes      = 256 * 1024
 	ADKSessionDeleteTimeoutSeconds = 5
-	GeminiModelName                = "gemini-3.8-flash"
+	GeminiModelName                = "gemini-4-hydrogen"
 )
 
 const ImagePrompt = `

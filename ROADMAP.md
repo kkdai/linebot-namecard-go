@@ -35,7 +35,7 @@ flowchart TD
     StateStore -->|Text Event| Runner["Shared ADK Runner (google.golang.org/adk)"]
     Runner <--> SessionSvc["Firestore + Shared Memory SessionService"]
     Runner <--> MemorySvc["Firestore + Shared Memory MemoryService"]
-    Runner --> Agent["LlmAgent (gemini-3.8-flash)"]
+    Runner --> Agent["LlmAgent (gemini-4-hydrogen)"]
     
     Agent -->|functiontool| T1["get_all_namecards"]
     Agent -->|functiontool| T2["get_namecard_by_id"]
@@ -93,7 +93,7 @@ flowchart TD
 - [x] 撰寫完整單元測試驗證所有 URI、按鈕與字元截斷邏輯。
 
 ### Step 5：Gemini Vision 單／雙面名片結構化辨識 (`internal/gemini`)
-- [x] 使用 `google.golang.org/genai` 設定 `gemini-3.8-flash` 模型與 `NAMECARD_SCHEMA`。
+- [x] 使用 `google.golang.org/genai` 設定 `gemini-4-hydrogen` 模型與 `NAMECARD_SCHEMA`。
 - [x] 實作 `GenerateJSONFromImage`（單面）與 `GenerateJSONFromTwoImages`（正反雙面合併），附加 `labels: {"client_id": "namecard"}`。
 - [x] 實作圖片格式正規化（支援將任意輸入圖片轉為標準 JPEG bytes）與 JSON 解析容錯處理。
 
