@@ -61,8 +61,8 @@ func TestGenerateJSONFromTwoImages_SendsPromptAndBothImagesWithSchema(t *testing
 	if out != `{"name":"王大明 David Wang"}` {
 		t.Errorf("unexpected output: %q", out)
 	}
-	if capturedModel != "gemini-3-flash-preview" {
-		t.Errorf("expected model gemini-3-flash-preview, got %q", capturedModel)
+	if capturedModel != "gemini-3.8-flash" {
+		t.Errorf("expected model gemini-3.8-flash, got %q", capturedModel)
 	}
 	if len(capturedContents) != 1 || len(capturedContents[0].Parts) != 3 {
 		t.Fatalf("expected 1 content with 3 parts (prompt + front + back), got %v", capturedContents)

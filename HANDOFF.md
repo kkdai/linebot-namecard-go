@@ -18,7 +18,7 @@
      - `FirestoreMemoryService`：實作 ADK `memory.Service`，將長期記憶同步至 Firestore `adk_memories` 集合。
      - `UserStateStore`：管理正反雙面等待狀態 (`pending_backside_confirm` / `awaiting_backside_image`)、欄位修改 (`editing_field` / `adding_memo`) 與 AI 修改二次確認 (`pending_update`)，具備共通記憶體快取、Firestore `user_states` 同步與 300 秒過期清理 (`SweepExpiredStates`)。
    - `internal/agent`（**Google ADK Go Agent + 5 Function Tools**）：
-     - 使用 `llmagent.New` (`gemini-3-flash-preview`) 與常駐共用的 `runner.Runner`。
+     - 使用 `llmagent.New` (`gemini-3.8-flash`) 與常駐共用的 `runner.Runner`。
      - 註冊 5 個強型別 `functiontool`：`get_all_namecards`、`get_namecard_by_id`、`display_namecard`、`update_namecard_memo`、`update_namecard_field`。
      - 內建 `FallbackKeywordSearch` 本地端關鍵字備援搜尋。
    - `internal/gemini`（**Gemini Vision 單／雙面名片 OCR**）：
