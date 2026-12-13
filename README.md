@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kkdai/linebot-namecard-go/actions/workflows/ci.yml/badge.svg)](https://github.com/kkdai/linebot-namecard-go/actions/workflows/ci.yml)
 
-這是一個基於 **Golang**、**Google Agent Development Kit (`google.golang.org/adk`)**、**Gemini Vision (`gemini-3-flash-preview`)** 與 **Cloud Firestore** 打造的 LINE 智慧名片管理機器人，完整移植並升級自 [`kkdai/linebot-namecard-python`](https://github.com/kkdai/linebot-namecard-python)。
+這是一個基於 **Golang**、**Google Agent Development Kit (`google.golang.org/adk`)**、**Gemini Vision (`gemini-3.8-flash`)** 與 **Cloud Firestore** 打造的 LINE 智慧名片管理機器人，完整移植並升級自 [`kkdai/linebot-namecard-python`](https://github.com/kkdai/linebot-namecard-python)。
 
 詳細遷移評估與架構規劃請參閱 **[ROADMAP.md](./ROADMAP.md)**。
 
